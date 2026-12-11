@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import type { Env } from '../types';
-import { getAccountById, getActiveAccountsByFeature, addAuditLog } from '../db/models';
+import { getAccountById, getActiveAccountsByFeature, addAuditLog, savePagesDeployCache, getPagesDeployCache } from '../db/models';
 import { cfFetch, cfFetchRaw, cfFetchAll } from '../services/cfApi';
 import { getWorkersUsageToday } from '../services/quotaTracker';
 import { mapConcurrent } from '../utils/concurrent';
@@ -12,6 +12,15 @@ import { deployWorker } from '../services/assetsDeploy';
 import { fetchScriptSafely } from '../services/ssrfGuard';
 import { varsToBindings, resolveManualBindings, buildPagesConfigsFromInput, ManualVarInput, ManualBindingInput } from '../services/bindings';
 import { getWorkerConfig, getPagesConfig, applyWorkerConfigDiff } from '../services/workerConfig';
+import { decidePagesRedeploy, PAGES_ZIP_CACHE_MAX_BYTES } from '../services/pagesRedeploy';
+import { uint8ToBase64 } from '../services/staticAssets';
+
+function base64ToUint8(b64: string): Uint8Array {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
 
 const app = new Hono<{ Bindings: Env }>();
 
@@ -544,9 +553,10 @@ app.post('/batch-deploy-pages', async (c) => {
   if (!zipFile && !isRedeploy) return c.json({ error: { code: 'NO_FILE', message: 'Zip file is required' } }, 400);
 
   let files: Array<{ path: string; buffer: Uint8Array }> = [];
+  let zipBytes: Uint8Array | null = null;
   if (zipFile) {
-    const zipBuffer = new Uint8Array(await zipFile.arrayBuffer());
-    files = await extractZipFiles(zipBuffer);
+    zipBytes = new Uint8Array(await zipFile.arrayBuffer());
+    files = await extractZipFiles(zipBytes);
     if (files.length === 0) return c.json({ error: { code: 'EMPTY_ZIP', message: 'Zip file contains no files' } }, 400);
   }
 
@@ -564,24 +574,43 @@ app.post('/batch-deploy-pages', async (c) => {
         const resolved = await resolveManualBindings(account, c.env.ENCRYPTION_KEY, bindingsInput);
 
         if (isRedeploy && !zipFile) {
-          // 重部署未换代码：先 PATCH deployment_configs，再 retry 最新 production
-          // deployment 生成新的部署记录——只改配置不产生 deployment，
-          // 新的环境变量/绑定不会在现网生效（Pages 配置只对新 deployment 生效）。
+          // 重部署未换代码：先 PATCH deployment_configs，再生成新的 deployment
+          // 让配置生效（Pages 配置只对新 deployment 生效，只改配置现网不变）。
+          // Git 集成项目可 retry 最新部署；Direct Upload 项目 CF 不允许 retry
+          // （8000055），只能用上次经本面板部署时缓存的 zip 重新上传部署。
           const project = await cfFetch<any>(account, `/accounts/${account.account_id}/pages/projects/${t.workerName}`, c.env.ENCRYPTION_KEY);
           const existingNames = Object.keys(project?.result?.deployment_configs?.production?.env_vars || {});
           const configs = buildPagesConfigsFromInput(vars, resolved, existingNames);
-          if (configs) {
-            await cfFetch(account, `/accounts/${account.account_id}/pages/projects/${t.workerName}`, c.env.ENCRYPTION_KEY, {
-              method: 'PATCH', body: JSON.stringify({ deployment_configs: configs }),
-            });
+          const cachedZip = await getPagesDeployCache(c.env.DB, account.id, t.workerName).catch(() => null);
+          const strategy = decidePagesRedeploy(project?.result?.source?.type, !!cachedZip);
+          if (strategy === 'need-zip') {
+            if (configs) {
+              await cfFetch(account, `/accounts/${account.account_id}/pages/projects/${t.workerName}`, c.env.ENCRYPTION_KEY, {
+                method: 'PATCH', body: JSON.stringify({ deployment_configs: configs }),
+              });
+            }
+            throw new Error('配置已保存到项目，但该项目是 Direct Upload 部署，Cloudflare 不允许 retry，且本面板没有缓存它的部署包；请上传一次 zip 部署（之后即可一键重新部署），或用 wrangler 重新部署使配置生效');
           }
-          const deps = await cfFetch<any>(account, `/accounts/${account.account_id}/pages/projects/${t.workerName}/deployments?env=production`, c.env.ENCRYPTION_KEY);
-          const latest = (deps?.result || [])[0];
-          if (!latest?.id) throw new Error('配置已更新，但该项目还没有 production 部署记录，无法自动重新部署；请先上传 zip 部署一次');
-          const retried = await cfFetch<any>(account, `/accounts/${account.account_id}/pages/projects/${t.workerName}/deployments/${latest.id}/retry`, c.env.ENCRYPTION_KEY, {
-            method: 'POST', body: JSON.stringify({}),
-          });
-          const newId = retried?.result?.id || '';
+          let newId = '';
+          if (strategy === 'cached-zip') {
+            const cachedFiles = await extractZipFiles(base64ToUint8(cachedZip!));
+            const deployed = await deployPages(account, c.env.ENCRYPTION_KEY, t.workerName, cachedFiles,
+              configs ? { deploymentConfigs: configs } : { commitMessage: 'Redeploy via CF Manager (config update)' });
+            newId = deployed?.id || '';
+          } else {
+            if (configs) {
+              await cfFetch(account, `/accounts/${account.account_id}/pages/projects/${t.workerName}`, c.env.ENCRYPTION_KEY, {
+                method: 'PATCH', body: JSON.stringify({ deployment_configs: configs }),
+              });
+            }
+            const deps = await cfFetch<any>(account, `/accounts/${account.account_id}/pages/projects/${t.workerName}/deployments?env=production`, c.env.ENCRYPTION_KEY);
+            const latest = (deps?.result || [])[0];
+            if (!latest?.id) throw new Error('配置已更新，但该项目还没有 production 部署记录，无法自动重新部署；请先上传 zip 部署一次');
+            const retried = await cfFetch<any>(account, `/accounts/${account.account_id}/pages/projects/${t.workerName}/deployments/${latest.id}/retry`, c.env.ENCRYPTION_KEY, {
+              method: 'POST', body: JSON.stringify({}),
+            });
+            newId = retried?.result?.id || '';
+          }
           await addAuditLog(c.env.DB, { account_id: account.id, action: 'redeploy_pages_config', target: t.workerName, detail: newId ? `deployment=${newId}` : undefined, status: 'success' });
           results.push({ ...t, success: true, ...(newId ? { deploymentId: newId } : {}) } as any);
           continue;
@@ -590,6 +619,10 @@ app.post('/batch-deploy-pages', async (c) => {
         const configs = buildPagesConfigsFromInput(vars, resolved);
 
         await deployPages(account, c.env.ENCRYPTION_KEY, t.workerName, files, configs ? { deploymentConfigs: configs } : { commitMessage: 'Batch deploy via CF Manager' });
+        // 缓存部署包：Direct Upload 项目之后配置型重新部署靠它重新上传
+        if (zipBytes && zipBytes.length <= PAGES_ZIP_CACHE_MAX_BYTES) {
+          await savePagesDeployCache(c.env.DB, account.id, t.workerName, uint8ToBase64(zipBytes)).catch(() => { /* 缓存失败不影响部署结果 */ });
+        }
         await addAuditLog(c.env.DB, { account_id: account.id, action: 'batch_deploy_pages', target: t.workerName, detail: `${files.length} files`, status: 'success' });
         results.push({ ...t, success: true });
       } catch (err: any) {

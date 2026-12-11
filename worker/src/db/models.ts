@@ -433,3 +433,30 @@ export async function ensureDefaultCatalogSource(db: D1Database, url: string, na
     await updateCatalogSource(db, existing.id, { url, name });
   }
 }
+
+// ============ Pages deploy zip cache (Direct Upload 重新部署) ============
+
+let pagesCacheTableReady = false;
+async function ensurePagesCacheTable(db: D1Database): Promise<void> {
+  if (pagesCacheTableReady) return;
+  await db.prepare(`CREATE TABLE IF NOT EXISTS pages_deploy_cache (
+    account_id INTEGER NOT NULL, project_name TEXT NOT NULL,
+    zip_base64 TEXT NOT NULL, updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (account_id, project_name))`).run();
+  pagesCacheTableReady = true;
+}
+
+export async function savePagesDeployCache(db: D1Database, accountId: number, projectName: string, zipBase64: string): Promise<void> {
+  await ensurePagesCacheTable(db);
+  await db.prepare(`INSERT INTO pages_deploy_cache (account_id, project_name, zip_base64, updated_at)
+    VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+    ON CONFLICT(account_id, project_name) DO UPDATE SET zip_base64 = excluded.zip_base64, updated_at = CURRENT_TIMESTAMP`)
+    .bind(accountId, projectName, zipBase64).run();
+}
+
+export async function getPagesDeployCache(db: D1Database, accountId: number, projectName: string): Promise<string | null> {
+  await ensurePagesCacheTable(db);
+  const row = await db.prepare('SELECT zip_base64 FROM pages_deploy_cache WHERE account_id = ? AND project_name = ?')
+    .bind(accountId, projectName).first<{ zip_base64: string }>();
+  return row?.zip_base64 || null;
+}

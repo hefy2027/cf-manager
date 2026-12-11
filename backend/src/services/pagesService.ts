@@ -232,3 +232,31 @@ export async function retryLatestPagesDeployment(account: Account, projectName: 
   const retried: any = await (cf.pages.projects.deployments as any).retry(projectName, latest.id, { account_id: accountId });
   return retried?.id || '';
 }
+
+// ============ Pages deploy zip cache (Direct Upload 重新部署) ============
+import { getDb } from '../db';
+
+let pagesCacheTableReady = false;
+function ensurePagesCacheTable(): void {
+  if (pagesCacheTableReady) return;
+  getDb().exec(`CREATE TABLE IF NOT EXISTS pages_deploy_cache (
+    account_id INTEGER NOT NULL, project_name TEXT NOT NULL,
+    zip_base64 TEXT NOT NULL, updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (account_id, project_name))`);
+  pagesCacheTableReady = true;
+}
+
+export function savePagesDeployCache(accountId: number, projectName: string, zipBase64: string): void {
+  ensurePagesCacheTable();
+  getDb().prepare(`INSERT INTO pages_deploy_cache (account_id, project_name, zip_base64, updated_at)
+    VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+    ON CONFLICT(account_id, project_name) DO UPDATE SET zip_base64 = excluded.zip_base64, updated_at = CURRENT_TIMESTAMP`)
+    .run(accountId, projectName, zipBase64);
+}
+
+export function getPagesDeployCache(accountId: number, projectName: string): string | null {
+  ensurePagesCacheTable();
+  const row = getDb().prepare('SELECT zip_base64 FROM pages_deploy_cache WHERE account_id = ? AND project_name = ?')
+    .get(accountId, projectName) as { zip_base64: string } | undefined;
+  return row?.zip_base64 || null;
+}

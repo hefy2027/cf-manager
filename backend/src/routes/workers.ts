@@ -28,13 +28,14 @@ import {
   // Pages settings
   getPagesProject, editPagesProject, listPagesDomains, addPagesDomain, removePagesDomain, listPagesDeployments, deletePagesDeployment, batchDeletePagesDeployments,
   // Resources for bindings
-  listKvNamespaces, listD1Databases, listR2Buckets, updatePagesBindings, retryLatestPagesDeployment,
+  listKvNamespaces, listD1Databases, listR2Buckets, updatePagesBindings, retryLatestPagesDeployment, savePagesDeployCache, getPagesDeployCache,
   // Usage
   getWorkersUsageToday,
 } from '../services/workerService';
 import { varsToBindings, resolveManualBindings, buildPagesConfigsFromInput, ManualVarInput, ManualBindingInput } from '../services/bindings';
 import { getWorkerConfig, getPagesConfig, applyWorkerConfigDiff } from '../services/workerService';
 import { deployPages as deployPagesService } from '../services/deploy/pagesDeploy';
+import { decidePagesRedeploy, PAGES_ZIP_CACHE_MAX_BYTES } from '../services/pagesRedeploy';
 import { getAllZones } from '../services/accountRouter';
 
 // 手动/批量 Worker 部署：script 可为单个 .js（单模块）或 .zip（多模块包）+ 可选 assets（zip 较大放宽到 50MB，与 Pages 一致）
@@ -606,15 +607,30 @@ router.post('/batch-deploy-pages', uploadPages.single('zipFile'), async (req: Re
         if (!validatePagesProjectName(t.workerName)) { results.push({ ...t, success: false, error: '项目名只能包含小写字母、数字和连字符' }); return; }
 
         if (isRedeploy && !req.file) {
-          // 重部署未换代码：先 PATCH deployment_configs，再 retry 最新 production
-          // deployment 生成新的部署记录——只改配置不产生 deployment，
-          // 新的环境变量/绑定不会在现网生效（Pages 配置只对新 deployment 生效）。
+          // 重部署未换代码：先 PATCH deployment_configs，再生成新的 deployment
+          // 让配置生效（Pages 配置只对新 deployment 生效，只改配置现网不变）。
+          // Git 集成项目可 retry 最新部署；Direct Upload 项目 CF 不允许 retry
+          // （8000055），只能用上次经本面板部署时缓存的 zip 重新上传部署。
           const resolved = await resolveManualBindings(account, bindingsInput);
           const project: any = await getPagesProject(account, t.workerName);
           const existingNames = Object.keys(project?.deployment_configs?.production?.env_vars || {});
           const configs = buildPagesConfigsFromInput(vars, resolved, existingNames);
-          if (configs) await updatePagesBindings(account, t.workerName, configs);
-          const newId = await retryLatestPagesDeployment(account, t.workerName);
+          let cachedZip: string | null = null;
+          try { cachedZip = getPagesDeployCache(account.id, t.workerName); } catch { /* 缓存读取失败按无缓存处理 */ }
+          const strategy = decidePagesRedeploy(project?.source?.type, !!cachedZip);
+          if (strategy === 'need-zip') {
+            if (configs) await updatePagesBindings(account, t.workerName, configs);
+            throw new Error('配置已保存到项目，但该项目是 Direct Upload 部署，Cloudflare 不允许 retry，且本面板没有缓存它的部署包；请上传一次 zip 部署（之后即可一键重新部署），或用 wrangler 重新部署使配置生效');
+          }
+          let newId = '';
+          if (strategy === 'cached-zip') {
+            const cachedFiles = extractZipFiles(Buffer.from(cachedZip!, 'base64'));
+            const deployed: any = await deployPagesService(account, t.workerName, cachedFiles, configs ? { deploymentConfigs: configs } : {});
+            newId = deployed?.id || '';
+          } else {
+            if (configs) await updatePagesBindings(account, t.workerName, configs);
+            newId = await retryLatestPagesDeployment(account, t.workerName);
+          }
           createAuditLog(account.id, 'redeploy_pages_config', t.workerName, newId ? `deployment=${newId}` : null, 'success');
           results.push({ ...t, success: true, ...(newId ? { deploymentId: newId } : {}) } as any);
           return;
@@ -623,6 +639,10 @@ router.post('/batch-deploy-pages', uploadPages.single('zipFile'), async (req: Re
         const resolved = await resolveManualBindings(account, bindingsInput);
         const configs = buildPagesConfigsFromInput(vars, resolved);
         await deployPagesService(account, t.workerName, files, configs ? { deploymentConfigs: configs } : {});
+        // 缓存部署包：Direct Upload 项目之后配置型重新部署靠它重新上传
+        if (req.file && req.file.buffer.length <= PAGES_ZIP_CACHE_MAX_BYTES) {
+          try { savePagesDeployCache(account.id, t.workerName, req.file.buffer.toString('base64')); } catch { /* 缓存失败不影响部署结果 */ }
+        }
         createAuditLog(account.id, 'batch_deploy_pages', t.workerName, `${files.length} files`, 'success');
         results.push({ ...t, success: true });
       } catch (err: any) {
