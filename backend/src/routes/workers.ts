@@ -28,7 +28,7 @@ import {
   // Pages settings
   getPagesProject, editPagesProject, listPagesDomains, addPagesDomain, removePagesDomain, listPagesDeployments, deletePagesDeployment, batchDeletePagesDeployments,
   // Resources for bindings
-  listKvNamespaces, listD1Databases, listR2Buckets, updatePagesBindings,
+  listKvNamespaces, listD1Databases, listR2Buckets, updatePagesBindings, retryLatestPagesDeployment,
   // Usage
   getWorkersUsageToday,
 } from '../services/workerService';
@@ -606,12 +606,17 @@ router.post('/batch-deploy-pages', uploadPages.single('zipFile'), async (req: Re
         if (!validatePagesProjectName(t.workerName)) { results.push({ ...t, success: false, error: '项目名只能包含小写字母、数字和连字符' }); return; }
 
         if (isRedeploy && !req.file) {
-          // 只更新配置：PATCH project deployment_configs
+          // 重部署未换代码：先 PATCH deployment_configs，再 retry 最新 production
+          // deployment 生成新的部署记录——只改配置不产生 deployment，
+          // 新的环境变量/绑定不会在现网生效（Pages 配置只对新 deployment 生效）。
           const resolved = await resolveManualBindings(account, bindingsInput);
-          const configs = buildPagesConfigsFromInput(vars, resolved);
+          const project: any = await getPagesProject(account, t.workerName);
+          const existingNames = Object.keys(project?.deployment_configs?.production?.env_vars || {});
+          const configs = buildPagesConfigsFromInput(vars, resolved, existingNames);
           if (configs) await updatePagesBindings(account, t.workerName, configs);
-          createAuditLog(account.id, 'redeploy_pages_config', t.workerName, null, 'success');
-          results.push({ ...t, success: true });
+          const newId = await retryLatestPagesDeployment(account, t.workerName);
+          createAuditLog(account.id, 'redeploy_pages_config', t.workerName, newId ? `deployment=${newId}` : null, 'success');
+          results.push({ ...t, success: true, ...(newId ? { deploymentId: newId } : {}) } as any);
           return;
         }
 
@@ -621,6 +626,8 @@ router.post('/batch-deploy-pages', uploadPages.single('zipFile'), async (req: Re
         createAuditLog(account.id, 'batch_deploy_pages', t.workerName, `${files.length} files`, 'success');
         results.push({ ...t, success: true });
       } catch (err: any) {
+        // 失败也要留审计记录，否则用户在面板里看不到任何痕迹
+        try { createAuditLog(t.accountId, isRedeploy && !req.file ? 'redeploy_pages_config' : 'batch_deploy_pages', t.workerName, String(err?.message || err).slice(0, 500), 'error'); } catch { /* 审计失败不掩盖原始错误 */ }
         results.push({ ...t, success: false, error: err.message });
       }
     });

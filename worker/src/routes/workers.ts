@@ -562,24 +562,39 @@ app.post('/batch-deploy-pages', async (c) => {
         if (!validatePagesProjectName(t.workerName)) { results.push({ ...t, success: false, error: '项目名只能包含小写字母、数字和连字符' }); continue; }
 
         const resolved = await resolveManualBindings(account, c.env.ENCRYPTION_KEY, bindingsInput);
-        const configs = buildPagesConfigsFromInput(vars, resolved);
 
         if (isRedeploy && !zipFile) {
-          // 重部署未换代码：只更新 deployment_configs
+          // 重部署未换代码：先 PATCH deployment_configs，再 retry 最新 production
+          // deployment 生成新的部署记录——只改配置不产生 deployment，
+          // 新的环境变量/绑定不会在现网生效（Pages 配置只对新 deployment 生效）。
+          const project = await cfFetch<any>(account, `/accounts/${account.account_id}/pages/projects/${t.workerName}`, c.env.ENCRYPTION_KEY);
+          const existingNames = Object.keys(project?.result?.deployment_configs?.production?.env_vars || {});
+          const configs = buildPagesConfigsFromInput(vars, resolved, existingNames);
           if (configs) {
             await cfFetch(account, `/accounts/${account.account_id}/pages/projects/${t.workerName}`, c.env.ENCRYPTION_KEY, {
               method: 'PATCH', body: JSON.stringify({ deployment_configs: configs }),
             });
           }
-          await addAuditLog(c.env.DB, { account_id: account.id, action: 'redeploy_pages_config', target: t.workerName, status: 'success' });
-          results.push({ ...t, success: true });
+          const deps = await cfFetch<any>(account, `/accounts/${account.account_id}/pages/projects/${t.workerName}/deployments?env=production`, c.env.ENCRYPTION_KEY);
+          const latest = (deps?.result || [])[0];
+          if (!latest?.id) throw new Error('配置已更新，但该项目还没有 production 部署记录，无法自动重新部署；请先上传 zip 部署一次');
+          const retried = await cfFetch<any>(account, `/accounts/${account.account_id}/pages/projects/${t.workerName}/deployments/${latest.id}/retry`, c.env.ENCRYPTION_KEY, {
+            method: 'POST', body: JSON.stringify({}),
+          });
+          const newId = retried?.result?.id || '';
+          await addAuditLog(c.env.DB, { account_id: account.id, action: 'redeploy_pages_config', target: t.workerName, detail: newId ? `deployment=${newId}` : undefined, status: 'success' });
+          results.push({ ...t, success: true, ...(newId ? { deploymentId: newId } : {}) } as any);
           continue;
         }
+
+        const configs = buildPagesConfigsFromInput(vars, resolved);
 
         await deployPages(account, c.env.ENCRYPTION_KEY, t.workerName, files, configs ? { deploymentConfigs: configs } : { commitMessage: 'Batch deploy via CF Manager' });
         await addAuditLog(c.env.DB, { account_id: account.id, action: 'batch_deploy_pages', target: t.workerName, detail: `${files.length} files`, status: 'success' });
         results.push({ ...t, success: true });
       } catch (err: any) {
+        // 失败也要留审计记录，否则用户在面板里看不到任何痕迹
+        try { await addAuditLog(c.env.DB, { account_id: t.accountId, action: isRedeploy && !zipFile ? 'redeploy_pages_config' : 'batch_deploy_pages', target: t.workerName, detail: String(err?.message || err).slice(0, 500), status: 'error' }); } catch { /* 审计失败不掩盖原始错误 */ }
         results.push({ ...t, success: false, error: err.message });
       }
     }

@@ -219,3 +219,16 @@ export async function batchDeletePagesDeployments(
 export async function updatePagesBindings(account: Account, projectName: string, deploymentConfigs: any): Promise<any> {
   return await editPagesProject(account, projectName, { deployment_configs: deploymentConfigs });
 }
+
+// retry 最新 production deployment：生成新的部署记录并让最新项目配置
+// （环境变量/绑定）生效。只 PATCH 配置不产生 deployment，现网不会变。
+export async function retryLatestPagesDeployment(account: Account, projectName: string): Promise<string> {
+  const accountId = account.account_id;
+  if (!accountId) throw new Error('Account ID is required');
+  const deps = await listPagesDeployments(account, projectName);
+  const latest = deps.find((d: any) => d.environment === 'production') || deps[0];
+  if (!latest?.id) throw new Error('配置已更新，但该项目还没有 production 部署记录，无法自动重新部署；请先上传 zip 部署一次');
+  const cf = getCfClient(account);
+  const retried: any = await (cf.pages.projects.deployments as any).retry(projectName, latest.id, { account_id: accountId });
+  return retried?.id || '';
+}

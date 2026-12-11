@@ -140,7 +140,11 @@ export async function resolveManualBindings(account: Account, encryptionKey: str
 }
 
 // 与 backend 相同的 Pages deployment_configs 构建（字段格式：kv_namespaces/d1_databases/r2_buckets 是对象 map）
-export function buildPagesConfigsFromInput(vars: ManualVarInput[], resolved: Record<string, unknown>[]): { production: any; preview: any } | undefined {
+// existingEnvVarNames：项目当前已有的环境变量名（重部署预填的来源）。
+// PATCH deployment_configs 的 env_vars 是按 key 合并：省略的 key 保持不变
+// （keep 的 secret 靠省略保留原值，绝不能回写无 value 的 secret_text 条目，那会清空它），
+// 被用户删掉的变量必须显式写 null 才会真正删除。
+export function buildPagesConfigsFromInput(vars: ManualVarInput[], resolved: Record<string, unknown>[], existingEnvVarNames?: string[]): { production: any; preview: any } | undefined {
   const prod: any = { compatibility_date: '2024-11-01' };
   const prev: any = { compatibility_date: '2024-11-01' };
   for (const v of vars || []) {
@@ -161,6 +165,15 @@ export function buildPagesConfigsFromInput(vars: ManualVarInput[], resolved: Rec
     else if (b.type === 'd1') { if (!prod.d1_databases) { prod.d1_databases = {}; prev.d1_databases = {}; } prod.d1_databases[b.name] = { id: (b as any).id }; prev.d1_databases[b.name] = { id: (b as any).id }; }
     else if (b.type === 'r2_bucket') { if (!prod.r2_buckets) { prod.r2_buckets = {}; prev.r2_buckets = {}; } prod.r2_buckets[b.name] = { name: (b as any).bucket_name }; prev.r2_buckets[b.name] = { name: (b as any).bucket_name }; }
     else if (b.type === 'ai') { prod.ai = { binding: b.name }; prev.ai = { binding: b.name }; }
+  }
+  if (existingEnvVarNames) {
+    const submitted = new Set((vars || []).filter(v => v.name && isValidBindingName(v.name)).map(v => v.name));
+    for (const name of existingEnvVarNames) {
+      if (submitted.has(name)) continue;
+      if (!prod.env_vars) { prod.env_vars = {}; prev.env_vars = {}; }
+      prod.env_vars[name] = null;
+      prev.env_vars[name] = null;
+    }
   }
   const hasConfigs = Object.keys(prod).length > 1;
   return hasConfigs ? { production: prod, preview: prev } : undefined;
