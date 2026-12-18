@@ -40,13 +40,14 @@ app.get('/', async (c) => {
     const items: any[] = [];
     const [workersRes, pagesRes] = await Promise.allSettled([
       cfFetch<{ result: any[] }>(account, `/accounts/${account.account_id}/workers/scripts`, c.env.ENCRYPTION_KEY),
-      cfFetch<{ result: any[] }>(account, `/accounts/${account.account_id}/pages/projects`, c.env.ENCRYPTION_KEY),
+      // Pages 列表默认每页 10 条且拒绝 per_page，必须逐页拉完，否则只剩第一页
+      cfFetchAll<any>(account, `/accounts/${account.account_id}/pages/projects`, c.env.ENCRYPTION_KEY, 0),
     ]);
     if (workersRes.status === 'fulfilled') {
       items.push(...(workersRes.value.result || []).map(w => ({ ...w, name: w.id, status: 'deployed', type: 'worker', cfAccountId: account.id, accountName: account.name })));
     } else { console.error(`[Workers] list failed for ${account.name}: ${workersRes.reason}`); }
     if (pagesRes.status === 'fulfilled') {
-      items.push(...(pagesRes.value.result || []).map(p => ({ ...p, name: p.name ?? p.id, type: 'pages', cfAccountId: account.id, accountName: account.name })));
+      items.push(...pagesRes.value.map(p => ({ ...p, name: p.name ?? p.id, type: 'pages', cfAccountId: account.id, accountName: account.name })));
     } else { console.error(`[Pages] list failed for ${account.name}: ${pagesRes.reason}`); }
     return items;
   }));
@@ -405,11 +406,11 @@ app.get('/summary', async (c) => {
       const [usageP, workersP, pagesP] = await Promise.allSettled([
         getWorkersUsageToday(account, c.env.ENCRYPTION_KEY),
         cfFetch<{ result: any[] }>(account, `/accounts/${account.account_id}/workers/scripts`, c.env.ENCRYPTION_KEY),
-        cfFetch<{ result: any[] }>(account, `/accounts/${account.account_id}/pages/projects`, c.env.ENCRYPTION_KEY),
+        cfFetchAll<any>(account, `/accounts/${account.account_id}/pages/projects`, c.env.ENCRYPTION_KEY, 0),
       ]);
       const usage = usageP.status === 'fulfilled' ? usageP.value : { requests: 0, errors: 0, subrequests: 0, cpuTimeMs: 0 };
       const workerCount = workersP.status === 'fulfilled' ? (workersP.value.result?.length || 0) : 0;
-      const pagesCount = pagesP.status === 'fulfilled' ? (pagesP.value.result?.length || 0) : 0;
+      const pagesCount = pagesP.status === 'fulfilled' ? pagesP.value.length : 0;
       return { accountId: account.id, accountName: account.name, ...usage, workerCount, pagesCount };
     } catch (err) {
       console.error(`[Summary] Failed for ${account.name}: ${err}`);
