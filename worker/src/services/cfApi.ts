@@ -125,6 +125,8 @@ interface CfListResponse<T> {
   result_info?: { page: number; per_page: number; total_pages: number; total_count: number };
 }
 
+// perPage 传 0 表示不带 per_page 参数：Pages 项目列表接口拒绝 per_page
+// （400 code 8000024），只认 page，默认每页 10 条，必须逐页拉完。
 export async function cfFetchAll<T>(
   account: Account,
   path: string,
@@ -135,7 +137,8 @@ export async function cfFetchAll<T>(
   let page = 1;
   while (true) {
     const sep = path.includes('?') ? '&' : '?';
-    const data = await cfFetch<CfListResponse<T>>(account, `${path}${sep}page=${page}&per_page=${perPage}`, encryptionKey);
+    const paging = perPage > 0 ? `page=${page}&per_page=${perPage}` : `page=${page}`;
+    const data = await cfFetch<CfListResponse<T>>(account, `${path}${sep}${paging}`, encryptionKey);
     all.push(...(data.result || []));
     if (!data.result_info || page >= data.result_info.total_pages) break;
     page++;
