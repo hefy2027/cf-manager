@@ -69,7 +69,7 @@ const PERMISSION_REQUIREMENTS = [
 function printHelp() {
   console.log([
     '用法：',
-    '  CLOUDFLARE_GLOBAL_KEY=... CLOUDFLARE_EMAIL=... \\',
+    '  CLOUDFLARE_API_TOKEN=... \\',
     '    node scripts/create-cloudflare-token.mjs [选项]',
     '',
     '选项：',
@@ -85,12 +85,10 @@ function printHelp() {
     '  --help                     显示此帮助',
     '',
     '认证环境变量：',
-    '  API Token：      CLOUDFLARE_API_TOKEN 或 CF_API_TOKEN',
-    '  Global API Key： CLOUDFLARE_GLOBAL_KEY 或 CLOUDFLARE_API_KEY',
-    '  邮箱：           CLOUDFLARE_EMAIL 或 CF_EMAIL',
+    '  API Token： CLOUDFLARE_API_TOKEN 或 CF_API_TOKEN',
     '',
-    '创建这个脚本所需的已有凭据必须能够读取权限组并创建 Token。通常是 API Tokens:Read + API Tokens:Write，',
-    '或者直接使用 Global API Key + Email。脚本不会把新 Token 写入文件。',
+    '创建这个脚本所需的已有凭据必须是能够读取权限组并创建 Token 的 API Token。',
+    '推荐使用 Cloudflare 的 Create Additional Tokens 模板。脚本不会把新 Token 写入文件。',
   ].join('\n'));
 }
 
@@ -141,10 +139,7 @@ function firstEnv(...names) {
 function getAuthentication() {
   const apiToken = firstEnv('CLOUDFLARE_API_TOKEN', 'CF_API_TOKEN');
   if (apiToken) return { kind: 'API Token', headers: { Authorization: 'Bearer ' + apiToken } };
-  const apiKey = firstEnv('CLOUDFLARE_GLOBAL_KEY', 'CLOUDFLARE_API_KEY', 'CF_API_KEY');
-  const email = firstEnv('CLOUDFLARE_EMAIL', 'CF_EMAIL');
-  if (apiKey && email) return { kind: 'Global API Key + Email', headers: { 'X-Auth-Email': email, 'X-Auth-Key': apiKey } };
-  throw new Error('未找到 Cloudflare 凭据。请设置 CLOUDFLARE_API_TOKEN，或同时设置 CLOUDFLARE_GLOBAL_KEY 和 CLOUDFLARE_EMAIL。');
+  throw new Error('未找到 API Token。请设置 CLOUDFLARE_API_TOKEN 或 CF_API_TOKEN。Global API Key 不能用于 Cloudflare 的 Token 创建接口。');
 }
 
 function normalizeName(value) {
@@ -297,7 +292,12 @@ async function requestJson(path, authentication, init = {}) {
 
 async function getUserTag(authentication, explicitUserTag) {
   if (explicitUserTag) return explicitUserTag;
-  const response = await requestJson('/user', authentication);
+  let response;
+  try {
+    response = await requestJson('/user', authentication);
+  } catch (error) {
+    throw new Error('无法自动读取 Cloudflare User ID。当前用于创建 Token 的 API Token 可能没有 User Details:Read 权限，请改用 --user-tag <tag>，或为该 API Token 增加 User Details:Read。原始错误：' + error.message);
+  }
   const userTag = response?.result?.id || response?.result?.tag;
   if (!userTag) throw new Error('无法从 /user 响应中读取用户标识，请改用 --user-tag <tag>');
   return userTag;

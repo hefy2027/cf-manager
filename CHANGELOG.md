@@ -1,5 +1,19 @@
 # Changelog
 
+## [Unreleased]
+
+### ✨ 新功能
+
+- **新增 Cloudflare API Token 自动创建脚本**：scripts/create-cloudflare-token.mjs 会动态读取当前权限组，生成用户、账号和 Zone 三类策略，支持资源范围限制、权限预览、dry-run 以及创建前确认。
+
+### 🐞 修复与优化
+
+- **部署工作流兼容 API Token**：Deploy to Cloudflare Pages (Secrets) 支持 CF_API_TOKEN，同时兼容 CF_GLOBAL_KEY 和旧版 CF_API_KEY，并自动识别凭据类型。
+- **完全覆盖部署保留资源 ID**：full_wipe 现在清空 D1 表和 KV 键值并重建 Schema，同时保留原有 D1 / KV 资源 ID，避免已有 Pages Deployment 的绑定失效。
+- **补充账户认证文档**：说明 API Token 权限、部署凭据兼容性和自动创建脚本的使用方式。
+
+- 无数据库变更，无需迁移。
+
 ## [2.4.4] - 2026-10-27
 
 ### 🐞 修复与优化
