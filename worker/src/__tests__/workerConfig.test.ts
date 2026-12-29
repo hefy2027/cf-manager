@@ -16,9 +16,9 @@ vi.mock('../services/assetsDeploy', () => ({
   deployWorker: vi.fn(async () => undefined),
 }));
 
-import { cfFetchRaw } from '../services/cfApi';
+import { cfFetch, cfFetchRaw } from '../services/cfApi';
 import { deployWorker } from '../services/assetsDeploy';
-import { applyWorkerConfigDiff } from '../services/workerConfig';
+import { applyWorkerConfigDiff, getWorkerConfig } from '../services/workerConfig';
 
 const account = { id: 1, account_id: 'account-1', name: 'test' } as any;
 
@@ -55,6 +55,8 @@ function workerResponse(): Response {
 
 describe('applyWorkerConfigDiff：只更新代码', () => {
   beforeEach(() => {
+    vi.mocked(cfFetch).mockReset();
+    vi.mocked(cfFetch).mockResolvedValue({ success: true });
     vi.mocked(cfFetchRaw).mockReset();
     vi.mocked(deployWorker).mockClear();
   });
@@ -102,5 +104,61 @@ describe('applyWorkerConfigDiff：只更新代码', () => {
       scriptContent: 'export default {}',
     })).rejects.toThrow('not found');
     expect(deployWorker).not.toHaveBeenCalled();
+  });
+});
+
+describe('getWorkerConfig：优先读 settings 接口', () => {
+  beforeEach(() => {
+    vi.mocked(cfFetch).mockReset();
+    vi.mocked(cfFetchRaw).mockReset();
+  });
+
+  it('settings 返回明文/机密变量与绑定，不再下载脚本包解析', async () => {
+    vi.mocked(cfFetch).mockResolvedValue({
+      success: true,
+      result: {
+        compatibility_date: '2026-06-26',
+        compatibility_flags: [],
+        bindings: [
+          { type: 'plain_text', name: 'EDGE_EVER_AUTH_USERNAME', text: 'adminnote' },
+          { type: 'secret_text', name: 'EDGE_EVER_AUTH_PASSWORD' },
+          { type: 'd1', name: 'DB', id: 'db-1', database_id: 'db-1' },
+          { type: 'assets', name: 'ASSETS' },
+          { type: 'durable_object_namespace', name: 'EVENTS', class_name: 'Events', namespace_id: 'ns-1' },
+        ],
+      },
+    });
+
+    const config = await getWorkerConfig(account, 'key', 'edgeever');
+
+    expect(cfFetch).toHaveBeenCalledWith(
+      account,
+      '/accounts/account-1/workers/scripts/edgeever/settings',
+      'key',
+    );
+    expect(cfFetchRaw).not.toHaveBeenCalled();
+    expect(config.vars).toEqual([
+      { name: 'EDGE_EVER_AUTH_USERNAME', value: 'adminnote', secret: false, type: 'plain_text' },
+      { name: 'EDGE_EVER_AUTH_PASSWORD', value: null, secret: true, type: 'secret_text' },
+    ]);
+    expect(config.bindings).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: 'd1', name: 'DB', resourceName: 'db-1' }),
+      expect.objectContaining({ type: 'durable_object', name: 'EVENTS', className: 'Events' }),
+    ]));
+    expect(config.hasAssets).toBe(true);
+    expect(config.compatibilityDate).toBe('2026-06-26');
+  });
+
+  it('settings 失败时回退到脚本包 metadata 解析', async () => {
+    vi.mocked(cfFetch).mockRejectedValue(new Error('settings unavailable'));
+    vi.mocked(cfFetchRaw).mockImplementation(async () => workerResponse());
+
+    const config = await getWorkerConfig(account, 'key', 'demo');
+
+    expect(config.vars).toEqual(expect.arrayContaining([
+      { name: 'FOO', value: 'bar', secret: false, type: 'plain_text' },
+      { name: 'TOKEN', value: null, secret: true, type: 'secret_text' },
+    ]));
+    expect(config.hasAssets).toBe(true);
   });
 });

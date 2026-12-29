@@ -54,14 +54,15 @@ function extractMetadataPart(buf: Uint8Array, contentType: string): any | null {
   return null;
 }
 
-export async function getWorkerConfig(account: Account, encryptionKey: string, name: string): Promise<WorkerConfig> {
-  const resp = await cfFetchRaw(account, `/accounts/${account.account_id}/workers/scripts/${name}`, encryptionKey);
-  if (!resp.ok) throw new CfApiError(resp.status, await resp.text());
-  const buf = new Uint8Array(await resp.arrayBuffer());
-  const meta = extractMetadataPart(buf, resp.headers.get('content-type') || '');
+function workerConfigFromBindings(
+  rawBindings: any[],
+  compatibilityDate?: string,
+  compatibilityFlags?: string[],
+  hasAssetsFlag = false,
+): WorkerConfig {
   const vars: WorkerConfig['vars'] = [];
   const bindings: WorkerConfig['bindings'] = [];
-  for (const b of (meta?.bindings || [])) {
+  for (const b of rawBindings) {
     if (b.type === 'plain_text') vars.push({ name: b.name, value: b.text ?? '', secret: false, type: 'plain_text' });
     else if (b.type === 'secret_text') vars.push({ name: b.name, value: null, secret: true, type: 'secret_text' });
     // CF 的 json binding 把值放在 json 字段里（对象/数组/数字…），回显为格式化文本供编辑
@@ -81,17 +82,51 @@ export async function getWorkerConfig(account: Account, encryptionKey: string, n
       });
     }
   }
-  const bindingTypes = [...new Set<string>((meta?.bindings || [])
+  const bindingTypes = [...new Set<string>(rawBindings
     .map((b: any) => b.type)
     .filter((type: unknown): type is string => typeof type === 'string' && type.length > 0))];
   return {
     vars,
     bindings,
     bindingTypes,
-    compatibilityDate: meta?.compatibility_date,
-    compatibilityFlags: meta?.compatibility_flags,
-    hasAssets: bindingTypes.includes('assets') || !!meta?.assets,
+    compatibilityDate,
+    compatibilityFlags,
+    hasAssets: bindingTypes.includes('assets') || hasAssetsFlag,
   };
+}
+
+export async function getWorkerConfig(account: Account, encryptionKey: string, name: string): Promise<WorkerConfig> {
+  // 优先用 settings 接口直接读 JSON 配置。旧路径下载整个脚本包再解析
+  // multipart metadata，带静态资源/多模块的 Worker（如 EdgeEver）会解析失败，
+  // 导致明文变量在界面上消失（机密变量走 secrets 接口所以仍能显示）。
+  try {
+    const data = await cfFetch<any>(
+      account,
+      `/accounts/${account.account_id}/workers/scripts/${name}/settings`,
+      encryptionKey,
+    );
+    const settings = data?.result;
+    if (Array.isArray(settings?.bindings)) {
+      return workerConfigFromBindings(
+        settings.bindings,
+        settings.compatibility_date,
+        settings.compatibility_flags,
+      );
+    }
+  } catch {
+    // settings 不可用（权限/旧接口）时回退到脚本包解析；Worker 不存在时
+    // 下面的脚本请求同样会报错，不会把缺失误报成空配置。
+  }
+  const resp = await cfFetchRaw(account, `/accounts/${account.account_id}/workers/scripts/${name}`, encryptionKey);
+  if (!resp.ok) throw new CfApiError(resp.status, await resp.text());
+  const buf = new Uint8Array(await resp.arrayBuffer());
+  const meta = extractMetadataPart(buf, resp.headers.get('content-type') || '');
+  return workerConfigFromBindings(
+    meta?.bindings || [],
+    meta?.compatibility_date,
+    meta?.compatibility_flags,
+    !!meta?.assets,
+  );
 }
 
 export async function getPagesConfig(account: Account, encryptionKey: string, name: string): Promise<WorkerConfig> {
