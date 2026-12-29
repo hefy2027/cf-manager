@@ -115,7 +115,7 @@ async function deployWorkerAssets(
 // 对称于 backend workerService.deployWorker：PUT worker.js（或 packageZip 多模块）+ 可选 assets（三阶段注入 ASSETS 绑定）。
 export async function deployWorker(
   account: Account, encryptionKey: string, name: string, content: Uint8Array,
-  options?: { bindings?: any[]; env?: Record<string, string>; assets?: any; assetsBuffer?: Uint8Array; packageZip?: Uint8Array; mainModule?: string; compatibilityDate?: string; compatibilityFlags?: string[]; traces?: boolean; logs?: boolean },
+  options?: { bindings?: any[]; env?: Record<string, string>; assets?: any; assetsBuffer?: Uint8Array; packageZip?: Uint8Array; mainModule?: string; compatibilityDate?: string; compatibilityFlags?: string[]; traces?: boolean; logs?: boolean; keepBindings?: string[]; keepAssets?: boolean },
 ): Promise<void> {
   const accountId = account.account_id;
   // 多模块：若提供 packageZip，本地解压为多个模块文件（与 wrangler 行为一致）。
@@ -145,6 +145,8 @@ export async function deployWorker(
     bindings: options?.bindings || [],
   };
   if (flags.size > 0) metadata.compatibility_flags = [...flags];
+  if (options?.keepBindings?.length) metadata.keep_bindings = [...new Set(options.keepBindings)];
+  if (options?.keepAssets && !options?.assets) metadata.keep_assets = true;
 
   // Workers 跟踪 / 日志开关（缺省均开启，与 store 部署一致）。
   // 注意：Cloudflare 不会从上传脚本的 metadata 读取 observability，必须等脚本上传成功后

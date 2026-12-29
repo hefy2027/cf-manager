@@ -30,17 +30,27 @@ export interface WorkerConfigVar {
 export interface WorkerConfigResult {
   vars: WorkerConfigVar[];
   bindings: WorkerConfigBinding[];
+  bindingTypes?: string[];
+  compatibilityDate?: string;
+  compatibilityFlags?: string[];
+  hasAssets?: boolean;
 }
 
 export async function getWorkerConfig(account: Account, name: string): Promise<WorkerConfigResult> {
   const authHeaders = getAuthHeaders(account);
   const resp = await proxyFetch(`${CF_BASE}/accounts/${account.account_id}/workers/scripts/${name}`, { headers: authHeaders }, 30000, undefined, account);
+  if (!resp.ok) throw new Error(`Failed to fetch worker config: ${resp.status} ${(await resp.text()).slice(0, 300)}`);
   const buf = Buffer.from(await resp.arrayBuffer());
   const contentType = (resp.headers.get('content-type') || '') as string;
   const vars: WorkerConfigVar[] = [];
   const bindings: WorkerConfigBinding[] = [];
+  const bindingTypes = new Set<string>();
+  let compatibilityDate: string | undefined;
+  let compatibilityFlags: string[] | undefined;
+  let hasAssets = false;
 
   const mapBinding = (b: any) => {
+    if (b.type) bindingTypes.add(b.type);
     if (b.type === 'plain_text') vars.push({ name: b.name, value: b.text ?? '', secret: false, type: 'plain_text' });
     else if (b.type === 'secret_text') vars.push({ name: b.name, value: null, secret: true, type: 'secret_text' });
     // CF 的 json binding 把值放在 json 字段里（对象/数组/数字…），回显为格式化文本供编辑
@@ -85,6 +95,9 @@ export async function getWorkerConfig(account: Account, name: string): Promise<W
             if (body.length >= 2 && body[body.length - 2] === 0x0d && body[body.length - 1] === 0x0a) body = body.subarray(0, body.length - 2);
             try {
               const meta = JSON.parse(body.toString());
+              compatibilityDate = meta.compatibility_date;
+              compatibilityFlags = meta.compatibility_flags;
+              hasAssets = !!meta.assets;
               for (const b of (meta.bindings || [])) mapBinding(b);
             } catch { /* metadata 解析失败忽略，走版本化 fallback */ }
           }
@@ -111,7 +124,14 @@ export async function getWorkerConfig(account: Account, name: string): Promise<W
     } catch { /* 读回失败静默，前端有降级提示 */ }
   }
 
-  return { vars, bindings };
+  return {
+    vars,
+    bindings,
+    bindingTypes: [...bindingTypes],
+    compatibilityDate,
+    compatibilityFlags,
+    hasAssets: hasAssets || bindingTypes.has('assets'),
+  };
 }
 
 export async function getPagesConfig(account: Account, name: string): Promise<WorkerConfigResult> {
@@ -166,9 +186,15 @@ export async function applyWorkerConfigDiff(
     type === 'durable_object_namespace' ? 'durable_object' :
     type === 'kv_namespace' ? 'kv' :
     type === 'r2_bucket' ? 'r2' : type;
-  const bindingFingerprint = (arr: any[]) => JSON.stringify((arr || []).filter((b: any) => b.type !== 'secret_text').map((b: any) => `${toIntentType(b.type)}:${b.name}`).sort());
+  const editableBindingTypes = new Set(['kv', 'd1', 'r2', 'ai', 'durable_object', 'service', 'queue']);
+  const bindingFingerprint = (arr: any[]) => JSON.stringify((arr || [])
+    .map((b: any) => ({ type: toIntentType(b.type), name: b.name }))
+    .filter((b: any) => editableBindingTypes.has(b.type))
+    .map((b: any) => `${b.type}:${b.name}`)
+    .sort());
   const bindingsChanged = bindingFingerprint(opts.bindings) !== bindingFingerprint(current.bindings);
-  console.log(`[DBG] applyWorkerConfigDiff name=${name} vars=${JSON.stringify((opts.vars || []).map((v: any) => `${v.name}:${resolveVarType(v)}${v.keep ? '(keep)' : ''}`))} plainChanged=${plainChanged} bindingsChanged=${bindingsChanged}`);
+  const hasNewScript = (opts.scriptContent !== undefined && opts.scriptContent !== null) || !!opts.packageZip;
+  console.log(`[DBG] applyWorkerConfigDiff name=${name} vars=${JSON.stringify((opts.vars || []).map((v: any) => `${v.name}:${resolveVarType(v)}${v.keep ? '(keep)' : ''}`))} plainChanged=${plainChanged} bindingsChanged=${bindingsChanged} hasNewScript=${hasNewScript}`);
 
   // 删除：现有 secret 不在目标集合
   for (const s of currentSecretNames) {
@@ -177,14 +203,33 @@ export async function applyWorkerConfigDiff(
     }
   }
 
-  if (plainChanged || bindingsChanged) {
+  const configChanged = plainChanged || bindingsChanged;
+  // 只要提供了新代码就必须上传，不能因为变量/绑定没变化而丢弃代码后假成功。
+  if (hasNewScript || configChanged) {
     let content: string | Buffer;
     if (opts.scriptContent !== undefined && opts.scriptContent !== null) content = opts.scriptContent;
     else if (opts.packageZip) content = '';
     else content = await getScriptContent(account, name); // 复用现有代码
-    console.log(`[DBG] redeploy content type=${typeof content} length=${Buffer.isBuffer(content) ? content.length : (content as string).length}`);
+    const codeOnly = hasNewScript && !configChanged;
+    const managedBindingTypes = new Set([
+      'plain_text', 'json', 'secret_text', 'assets',
+      'kv_namespace', 'd1', 'r2_bucket', 'ai',
+      'durable_object_namespace', 'service', 'queue',
+    ]);
+    const preservedBindingTypes = codeOnly
+      ? (current.bindingTypes || [])
+      : [...new Set([
+          'secret_text',
+          ...(current.hasAssets ? ['assets'] : []),
+          ...(current.bindingTypes || []).filter(type => !managedBindingTypes.has(type)),
+        ])];
+    console.log(`[DBG] redeploy content type=${typeof content} length=${Buffer.isBuffer(content) ? content.length : (content as string).length} codeOnly=${codeOnly}`);
     await deployWorker(account, name, content, {
-      bindings: opts.bindings,
+      bindings: codeOnly ? [] : opts.bindings.filter(b => b.type !== 'secret_text'),
+      keepBindings: preservedBindingTypes,
+      keepAssets: !!current.hasAssets,
+      compatibilityDate: current.compatibilityDate,
+      compatibilityFlags: current.compatibilityFlags,
       // 版本化 worker 下 PUT 只创建版本不部署，必须显式创建 deployment 才会上线（否则重部署的 vars/bindings 不生效）
       createDeployment: true,
       ...(opts.packageZip ? { packageZip: opts.packageZip, mainModule: opts.mainModule } : {}),

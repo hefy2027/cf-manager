@@ -29,6 +29,8 @@ export interface DeployWorkerOptions {
   enableSubdomain?: boolean;
   createDeployment?: boolean;
   deploymentAnnotation?: Record<string, string>;
+  keepBindings?: string[];
+  keepAssets?: boolean;
 }
 
 
@@ -240,6 +242,8 @@ export async function deployWorker(
     compatibility_date: options?.compatibilityDate || '2024-11-01',
   };
   if (flags.size > 0) metadata.compatibility_flags = [...flags];
+  if (options?.keepBindings?.length) metadata.keep_bindings = [...new Set(options.keepBindings)];
+  if (options?.keepAssets && !options?.assets) metadata.keep_assets = true;
 
   // Workers 跟踪 / 日志开关（缺省均开启，与 store 部署一致）。
   // 注意：Cloudflare 不会从上传脚本的 metadata 读取 observability，必须等脚本上传成功后
