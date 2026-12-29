@@ -13,7 +13,6 @@ const SCOPE = Object.freeze({
 /* Cloudflare permission names change occasionally. Resolve IDs at runtime. */
 const PERMISSION_REQUIREMENTS = [
   { key: 'user-details-read', displayName: 'User.User Details:Read', resourceType: 'user', scopes: [SCOPE.user], names: ['User Details Read', 'User Details:Read'] },
-  { key: 'account-read', displayName: 'Account.Account:Read', resourceType: 'account', scopes: [SCOPE.account], names: ['Account Read'] },
   { key: 'account-analytics-read', displayName: 'Account.Account Analytics:Read', resourceType: 'account', scopes: [SCOPE.account], names: ['Account Analytics Read', 'Account Analytics:Read'] },
   { key: 'workers-scripts-read', displayName: 'Account.Workers Scripts:Read', resourceType: 'account', scopes: [SCOPE.account], names: ['Workers Scripts Read', 'Workers Scripts:Read'] },
   { key: 'workers-scripts-write', displayName: 'Account.Workers Scripts:Edit', resourceType: 'account', scopes: [SCOPE.account], names: ['Workers Scripts Write', 'Workers Scripts Edit', 'Workers Scripts:Edit'] },
@@ -40,11 +39,8 @@ const PERMISSION_REQUIREMENTS = [
   { key: 'account-rulesets-read', displayName: 'Account.Rulesets:Read', resourceType: 'account', scopes: [SCOPE.account], names: ['Account Rulesets Read', 'Rulesets Read'] },
   { key: 'account-rulesets-write', displayName: 'Account.Rulesets:Edit', resourceType: 'account', scopes: [SCOPE.account], names: ['Account Rulesets Write', 'Account Rulesets Edit', 'Rulesets Write', 'Rulesets Edit'] },
   { key: 'billing-read', displayName: 'Account.Billing:Read', resourceType: 'account', scopes: [SCOPE.account], optional: true, names: ['Billing Read', 'Billing:Read'] },
-  { key: 'zone-zone-read', displayName: 'Zone.Zone:Read', resourceType: 'zone', scopes: [SCOPE.zone], names: ['Zone Zone Read', 'Zone.Zone:Read'] },
   { key: 'zone-read', displayName: 'Zone:Read', resourceType: 'zone', scopes: [SCOPE.zone], names: ['Zone Read'] },
-  { key: 'zone-zone-write', displayName: 'Zone.Zone:Edit', resourceType: 'zone', scopes: [SCOPE.zone], names: ['Zone Zone Edit', 'Zone Zone Write', 'Zone.Zone:Edit'] },
   { key: 'zone-write', displayName: 'Zone:Edit', resourceType: 'zone', scopes: [SCOPE.zone], names: ['Zone Write', 'Zone Edit'] },
-  { key: 'zone-dns-edit', displayName: 'Zone.DNS:Edit', resourceType: 'zone', scopes: [SCOPE.zone], names: ['Zone DNS Edit', 'Zone DNS Write', 'Zone.DNS:Edit'] },
   { key: 'dns-read', displayName: 'Zone.DNS:Read', resourceType: 'zone', scopes: [SCOPE.zone], names: ['DNS Read', 'DNS:Read'] },
   { key: 'dns-write', displayName: 'Zone.DNS:Edit (records)', resourceType: 'zone', scopes: [SCOPE.zone], names: ['DNS Write', 'DNS Edit', 'DNS:Edit'] },
   { key: 'zone-settings-read', displayName: 'Zone.Zone Settings:Read', resourceType: 'zone', scopes: [SCOPE.zone], names: ['Zone Settings Read', 'Zone Settings:Read'] },
@@ -56,8 +52,6 @@ const PERMISSION_REQUIREMENTS = [
   { key: 'origin-write', displayName: 'Zone.Origin Rules:Edit', resourceType: 'zone', scopes: [SCOPE.zone], names: ['Origin Write', 'Origin Edit'] },
   { key: 'dynamic-redirects-read', displayName: 'Zone.Dynamic URL Redirects:Read', resourceType: 'zone', scopes: [SCOPE.zone], names: ['Dynamic URL Redirects Read'] },
   { key: 'dynamic-redirects-write', displayName: 'Zone.Dynamic URL Redirects:Edit', resourceType: 'zone', scopes: [SCOPE.zone], names: ['Dynamic URL Redirects Write', 'Dynamic URL Redirects Edit'] },
-  { key: 'single-redirects-read', displayName: 'Zone.Single Redirect:Read', resourceType: 'zone', scopes: [SCOPE.zone], names: ['Mass URL Redirects Read', 'Single Redirect Read'] },
-  { key: 'single-redirects-write', displayName: 'Zone.Single Redirect:Edit', resourceType: 'zone', scopes: [SCOPE.zone], names: ['Mass URL Redirects Write', 'Mass URL Redirects Edit', 'Single Redirect Write', 'Single Redirect Edit'] },
   { key: 'transform-rules-read', displayName: 'Zone.Transform Rules:Read', resourceType: 'zone', scopes: [SCOPE.zone], names: ['Zone Transform Rules Read', 'Transform Rules Read'] },
   { key: 'transform-rules-write', displayName: 'Zone.Transform Rules:Edit', resourceType: 'zone', scopes: [SCOPE.zone], names: ['Zone Transform Rules Write', 'Zone Transform Rules Edit', 'Transform Rules Write', 'Transform Rules Edit'] },
   { key: 'cache-rules-read', displayName: 'Zone.Cache Rules:Read', resourceType: 'zone', scopes: [SCOPE.zone], names: ['Cache Settings Read', 'Cache Rules Read'] },

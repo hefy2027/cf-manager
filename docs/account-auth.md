@@ -59,6 +59,8 @@ API Token 是 Cloudflare 推荐的认证方式，支持细粒度的权限控制�
    - `Zone.Cache Rules:Edit` — 缓存设置规则（"规则引擎"）
    - `Zone.WAF:Edit` — 防火墙自定义规则（"规则引擎"）
    - `Zone.Rate Limiting Rules:Edit`（或 `Zone.WAF:Edit` 下的速率限制规则）— 速率限制规则（"规则引擎"）。**注意**：原 `Zone.Rate Limiting:Edit` 已从权限列表中移除，速率限制能力已并入 WAF / 规则集体系，请使用 `Rate Limiting Rules` 或 `Custom Rules` 相关权限
+> Cloudflare API 返回的权限组名称与 Dashboard 中文标签可能不同。脚本会按当前 API 名称匹配，例如 Zone Read、Zone Write、DNS Write 和 Dynamic URL Redirects Read/Write，不需要为同一项重复添加旧版 Zone.Zone 或 Zone DNS 名称。
+
 7. 设置 Token 名称，确认资源范围：
    - **Account Resources**：选择 `All accounts` 或指定账户（推荐选 `All accounts`，方便多账户管理）
    - **Zone Resources**：选择 `All zones` 或指定区域（推荐选 `All zones`，Workers 路由和 DNS 管理需要）
