@@ -59,11 +59,38 @@ API Token 是 Cloudflare 推荐的认证方式，支持细粒度的权限控制�
    - `Zone.Cache Rules:Edit` — 缓存设置规则（"规则引擎"）
    - `Zone.WAF:Edit` — 防火墙自定义规则（"规则引擎"）
    - `Zone.Rate Limiting Rules:Edit`（或 `Zone.WAF:Edit` 下的速率限制规则）— 速率限制规则（"规则引擎"）。**注意**：原 `Zone.Rate Limiting:Edit` 已从权限列表中移除，速率限制能力已并入 WAF / 规则集体系，请使用 `Rate Limiting Rules` 或 `Custom Rules` 相关权限
+> Cloudflare API 返回的权限组名称与 Dashboard 中文标签可能不同。脚本会按当前 API 名称匹配，例如 Zone Read、Zone Write、DNS Write 和 Dynamic URL Redirects Read/Write，不需要为同一项重复添加旧版 Zone.Zone 或 Zone DNS 名称。
+
 7. 设置 Token 名称，确认资源范围：
    - **Account Resources**：选择 `All accounts` 或指定账户（推荐选 `All accounts`，方便多账户管理）
    - **Zone Resources**：选择 `All zones` 或指定区域（推荐选 `All zones`，Workers 路由和 DNS 管理需要）
 8. 点击 **Continue to summary** → **Create Token**
 9. 复制生成的 Token（仅显示一次，请妥善保存）
+
+### 用脚本自动创建全功能 Token
+
+如果不想在 Dashboard 中逐项勾选权限，可以使用仓库里的脚本。脚本会从 Cloudflare 实时读取权限组 ID，兼容当前的 Read / Write 命名和旧版 Edit 命名，然后先打印预览，确认后才创建 Token。
+
+创建脚本本身需要一个已有的 Cloudflare API Token，并且该 Token 至少要能读取权限组和创建用户 Token。推荐在 Cloudflare 的 API Tokens 页面使用 Create Additional Tokens 模板创建这个临时 Token。Global API Key 不能调用 Cloudflare 的用户 Token 创建接口。脚本不会保存新 Token。
+
+先做 dry-run，确认权限和资源范围：
+
+~~~bash
+export CLOUDFLARE_API_TOKEN='用于创建其他 Token 的 API Token'
+
+node scripts/create-cloudflare-token.mjs \
+  --name cf-manager-runtime \
+  --account-id 你的AccountID \
+  --zone-id 你的ZoneID \
+  --user-tag 你的UserID \
+  --dry-run
+~~~
+
+确认输出后，去掉 --dry-run 再执行。脚本会要求输入 CREATE，也可以在明确确认后加 --yes。省略 --account-id 和 --zone-id 时，Token 会覆盖全部账号和全部 Zone。只管理固定资源时建议传入对应 ID。--include-billing 会额外加入 Account.Billing:Read，用于识别 Workers 计划类型。如果账号权限列表中没有 Browser Run / Browser Rendering，可加 --skip-browser-rendering 创建不含浏览器渲染能力的 Token。
+
+如果用于创建其他 Token 的 API Token 只有 API Tokens:Write，无法调用 /user 自动读取 User ID，可以在命令中补充 --user-tag 你的UserID。也可以给用于创建 Token 的 API Token 增加 User Details:Read，让脚本自动读取 User ID。--skip-user-details 会省略目标 Token 的 User.User Details:Read 权限，CF Manager 的凭证测试可能因此无法正常工作。
+
+脚本位置为 scripts/create-cloudflare-token.mjs，也支持 CLOUDFLARE_API_TOKEN 或项目部署工作流常用的 CF_API_TOKEN 环境变量。
 
 ---
 
