@@ -109,6 +109,7 @@ CF Manager 支持三种部署方式。推荐使用 **Fork 一键部署**，最�
 | Secret 名称 | 说明 |
 |---|---|
 | `CF_GLOBAL_KEY` | Cloudflare Global API Key（legacy，权限等同账户所有者） |
+| `CF_API_KEY` | 旧名称，API Token 或 Global API Key（自动检测） |
 | `CF_EMAIL` | Cloudflare 账号邮箱 |
 | `ENCRYPTION_KEY` | 加密密钥（可填 `cfmgrbest`） |
 | `API_SECRET` | 访问密码（可填 `cfmgrbest`） |
@@ -118,6 +119,8 @@ CF Manager 支持三种部署方式。推荐使用 **Fork 一键部署**，最�
 
 > 如有多个 Cloudflare 账户，可创建多个 Environment，每个配不同的密钥。部署时输入对应环境名即可。
 > 需要完全避免元数据暴露时，用此方式而非方式一。
+
+该工作流也兼容旧版 Secret 名称 `CF_API_KEY`。已有 `CF_API_KEY` 的配置无需重命名。
 
 **方式三：手动输入版本（凭据二选一）**
 
