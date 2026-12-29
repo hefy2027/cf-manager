@@ -9,9 +9,9 @@
           <div
             v-for="s in suggestions"
             :key="s"
-            style="cursor: pointer; padding: 12px 20px; font-size: 14px; border: 1px solid var(--app-border); border-radius: 24px; background: var(--app-bg-card); color: var(--app-text-primary); transition: all 0.2s;"
-            @mouseenter="(e: MouseEvent) => { const t = e.target as HTMLElement; t.style.borderColor = '#2080f0'; t.style.color = '#2080f0'; }"
-            @mouseleave="(e: MouseEvent) => { const t = e.target as HTMLElement; t.style.borderColor = '#e0e0e0'; t.style.color = '#333'; }"
+            style="cursor: pointer; padding: 12px 20px; font-size: 14px; border: 1px solid var(--app-border-input); border-radius: 24px; background: var(--app-bg-card); color: var(--app-text-primary); transition: all 0.2s;"
+            @mouseenter="(e: MouseEvent) => { const t = e.target as HTMLElement; t.style.borderColor = 'var(--theme-primary)'; t.style.color = 'var(--theme-primary)'; }"
+            @mouseleave="(e: MouseEvent) => { const t = e.target as HTMLElement; t.style.borderColor = 'var(--app-border-input)'; t.style.color = 'var(--app-text-primary)'; }"
             @click="useSuggestion(s)"
           >
             {{ s }}
@@ -23,11 +23,11 @@
       <div v-for="(msg, idx) in messages" :key="idx" style="margin-bottom: 20px; display: flex; flex-direction: column; align-items: flex-end;">
         <!-- 用户消息 -->
         <div v-if="msg.role === 'user'" style="display: flex; justify-content: flex-end; width: 100%;">
-          <div style="background: #18a058; color: white; padding: 12px 16px; border-radius: 16px 16px 4px 16px; max-width: 70%; font-size: 15px; line-height: 1.6; white-space: pre-wrap;">{{ msg.content }}</div>
+          <div style="background: var(--theme-primary); color: white; padding: 12px 16px; border-radius: 16px 16px 4px 16px; max-width: 70%; font-size: 15px; line-height: 1.6; white-space: pre-wrap;">{{ msg.content }}</div>
         </div>
         <!-- AI 消息 -->
         <div v-else style="display: flex; justify-content: flex-start; width: 100%; gap: 10px;">
-          <div style="width: 36px; height: 36px; border-radius: 50%; background: #2080f0; color: white; display: flex; align-items: center; justify-content: center; font-size: 14px; flex-shrink: 0;">AI</div>
+          <div style="width: 36px; height: 36px; border-radius: 50%; background: var(--theme-primary); color: white; display: flex; align-items: center; justify-content: center; font-size: 14px; flex-shrink: 0;">AI</div>
           <div style="background: var(--app-bg-secondary); padding: 12px 16px; border-radius: 4px 16px 16px 16px; max-width: 70%; font-size: 15px; line-height: 1.6;">
             <!-- 思考过程 -->
             <div v-if="msg.reasoning" style="margin-bottom: 10px;">
@@ -43,7 +43,7 @@
             <!-- 回答内容 -->
             <div style="white-space: pre-wrap;">{{ msg.content }}</div>
             <!-- 加载中 -->
-            <div v-if="msg.loading" style="color: var(--app-text-disabled);">
+            <div v-if="msg.loading" style="color: var(--app-text-tertiary);">
               <n-spin size="small" /> {{ t('ai.thinking') }}
             </div>
           </div>
@@ -70,6 +70,7 @@
           :loading="modelsLoading"
           size="small"
           filterable
+          :render-label="renderModelLabel"
           @update:value="onModelChange"
         />
         <n-button v-if="messages.length > 0" size="small" quaternary @click="messages = []">
@@ -97,10 +98,11 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, watch, onMounted, nextTick, computed } from 'vue';
+import { ref, reactive, watch, onMounted, onBeforeUnmount, nextTick, computed } from 'vue';
 import { useMessage } from 'naive-ui';
 import { useI18n } from 'vue-i18n';
 import { accountsApi } from '../api/accounts';
+import { renderPaidModelLabel } from '../utils/paidLabel';
 
 interface ChatMessage {
   role: 'user' | 'assistant';
@@ -116,7 +118,7 @@ const message = useMessage();
 const selectedAccount = ref<string>('auto'); // 'auto' = 自动分配
 const accountOptions = ref<{ label: string; value: string }[]>([]);
 const selectedModel = ref('');
-const modelOptions = ref<{ label: string; value: string }[]>([]);
+const modelOptions = ref<{ label: string; value: string; requirePaid?: boolean }[]>([]);
 const modelsLoading = ref(false);
 const prompt = ref('');
 const messages = ref<ChatMessage[]>([]);
@@ -138,13 +140,31 @@ const suggestions = computed(() => [
   t('ai.suggestions.s6'),
 ]);
 
+// 付费模型 value 集合
+const paidModelValues = computed(() => new Set(
+  modelOptions.value.filter((o) => o.requirePaid).map((o) => o.value)
+));
+
+// naive-ui n-select 的 render-label 是函数 prop（不是 slot），须返回 VNode/字符串
+function renderModelLabel(option: any) {
+  return renderPaidModelLabel(option, !!option.value && paidModelValues.value.has(option.value));
+}
+
 async function fetchAccounts() {
   try {
     const { data } = await accountsApi.getAll();
-    const accounts = (data.accounts || []).filter((a: any) => a.is_active && (a.enabled_features || '').includes('ai')).map((a: any) => ({
-      label: a.name,
-      value: a.account_id || String(a.id), // Use account_id (Cloudflare ID) for AI requests
-    }));
+    const seen = new Set<string>();
+    const accounts = (data.accounts || [])
+      .filter((a: any) => a.is_active && (a.enabled_features || '').includes('ai'))
+      .map((a: any) => ({
+        label: a.name,
+        value: a.account_id || String(a.id), // Use account_id (Cloudflare ID) for AI requests
+      }))
+      .filter((opt: { value: string }) => {
+        if (!opt.value || seen.has(opt.value)) return false;
+        seen.add(opt.value);
+        return true;
+      });
     accountOptions.value = [
       { label: '🤖 ' + t('ai.autoAssign'), value: 'auto' },
       ...accounts,
@@ -169,7 +189,7 @@ async function fetchModels() {
     modelOptions.value = (data.data || []).map((m: any) => {
       const fullName = m.id || m.name;
       const shortName = fullName.replace(/^@cf\//, '');
-      return { label: shortName, value: fullName };
+      return { label: shortName, value: fullName, requirePaid: !!m.require_workers_paid };
     });
     
     if (modelOptions.value.length && !modelOptions.value.find(o => o.value === selectedModel.value)) {
@@ -282,7 +302,7 @@ async function sendMessage() {
             if (parsed.error) {
               message.error(parsed.error.message || JSON.stringify(parsed.error));
             }
-          } catch (e) {
+          } catch (_e) {
             console.warn('Failed to parse SSE:', data);
           }
         }
@@ -322,6 +342,10 @@ function scrollToBottom() {
     }
   });
 }
+
+onBeforeUnmount(() => {
+  stopInference();
+});
 
 onMounted(() => {
   fetchAccounts();
@@ -368,7 +392,7 @@ watch(selectedAccount, () => {
   min-width: 0;
   height: 28px;
   padding: 0 8px;
-  border: 1px solid var(--app-border);
+  border: 1px solid var(--app-border-input);
   border-radius: 4px;
   cursor: pointer;
   transition: background-color 0.2s;

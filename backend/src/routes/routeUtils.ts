@@ -18,22 +18,32 @@ export function isDemoAccountId(id: number): boolean {
 }
 
 /**
- * 演示账户「毁灭性操作」保护中间件。
- * 拦截所有针对演示账户的销毁/删除类操作，返回 403 DEMO_PROTECTED：
- *  - 所有 DELETE 请求（删 KV 命名空间/键、删 D1 库、删 R2 桶/对象、删 Worker/Pages、删 Secret/Domain/Route、删 DNS 记录等）
- *  - 批量删除类 POST 请求（KV/R2 的 bulk-delete）
- * 注：D1 写查询（INSERT/UPDATE/DELETE/DROP/ALTER 等）在 storage 路由的 query handler 内单独拦截。
+ * 判断当前是否为演示（Demo）部署。
+ * 约定：配置了 DEMO_ACCOUNT_IDS 即视为演示实例（对外只读展示）。
+ * 用于禁用会把账户清单/凭证整体带出的功能（如 CSV 导出）。
+ */
+export function isDemoMode(): boolean {
+  return !!config.demoAccountIds;
+}
+
+/**
+ * 演示账户「只读」保护中间件。
+ * 演示账户应保持只读：拦截除 GET/HEAD/OPTIONS 外的所有写操作（含 PUT/PATCH/POST/DELETE），
+ * 命中即返回 403 DEMO_PROTECTED。
+ * 例外：D1 查询接口（POST .../d1/:dbId/query）属于只读 SELECT，允许执行；其写 SQL（INSERT/UPDATE/DELETE 等）
+ * 已在 storage 路由的 query handler 内单独拦截。
  */
 export function demoDestructiveGuard(req: Request, res: Response, next: NextFunction): void {
   const method = req.method.toUpperCase();
-  const isDestructive =
-    method === 'DELETE' ||
-    (method === 'POST' && /\/bulk-delete$/.test(req.path || ''));
+  const path = req.path || '';
+  const isWrite = !['GET', 'HEAD', 'OPTIONS'].includes(method);
+  const isD1Query = method === 'POST' && /\/d1\/[^/]+\/query$/.test(path);
+  const isDestructive = isWrite && !isD1Query;
 
   if (isDestructive) {
     const accountId = parseInt(req.params.accountId as string, 10);
     if (!isNaN(accountId) && isDemoAccountId(accountId)) {
-      res.status(403).json({ error: { code: 'DEMO_PROTECTED', message: '演示账户不可执行删除/销毁操作' } });
+      res.status(403).json({ error: { code: 'DEMO_PROTECTED', message: '演示账户不可被修改或删除' } });
       return;
     }
   }

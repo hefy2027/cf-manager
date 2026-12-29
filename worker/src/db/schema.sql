@@ -8,8 +8,8 @@ CREATE TABLE IF NOT EXISTS accounts (
   account_id      TEXT,
   is_active       INTEGER DEFAULT 1,
   enabled_features TEXT DEFAULT 'ai,workers,browser_render,dns,storage',
-  password        TEXT,
   available_features TEXT DEFAULT '',
+  worker_plan     TEXT DEFAULT 'free',
   proxy_url       TEXT DEFAULT '',
   proxy_enabled   INTEGER DEFAULT 0,
   created_at      DATETIME DEFAULT CURRENT_TIMESTAMP,
@@ -36,6 +36,9 @@ CREATE TABLE IF NOT EXISTS audit_log (
   status      TEXT NOT NULL CHECK(status IN ('success', 'error')),
   created_at  DATETIME DEFAULT CURRENT_TIMESTAMP
 );
+
+CREATE INDEX IF NOT EXISTS idx_audit_log_created_at ON audit_log(created_at);
+CREATE INDEX IF NOT EXISTS idx_audit_log_action_created ON audit_log(action, created_at);
 
 CREATE TABLE IF NOT EXISTS app_settings (
   key   TEXT PRIMARY KEY,

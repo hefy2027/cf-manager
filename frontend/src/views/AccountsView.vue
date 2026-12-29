@@ -4,11 +4,20 @@
       <n-h2>{{ t('accounts.title') }}</n-h2>
       <n-space>
         <n-button @click="showImportModal = true">{{ t('accounts.importCsv') }}</n-button>
+        <n-tooltip v-if="isDemoMode" trigger="hover">
+          <template #trigger>
+            <span style="display: inline-block;">
+              <n-button disabled>{{ t('accounts.exportCsv') }}</n-button>
+            </span>
+          </template>
+          {{ t('accounts.exportDemoDisabled') }}
+        </n-tooltip>
+        <n-button v-else @click="openExportModal">{{ t('accounts.exportCsv') }}</n-button>
         <n-button type="primary" @click="showAddModal = true">{{ t('accounts.addAccount') }}</n-button>
       </n-space>
     </n-space>
 
-    <n-space align="center" :size="12" style="margin: 12px 0;">
+    <n-space align="center" :size="12" style="margin-bottom: 12px; flex-shrink: 0;">
       <n-button-group size="small">
         <n-button :type="accountStore.filter === 'all' ? 'primary' : 'default'" @click="handleFilterChange('all')">{{ t('accounts.filterAll') }} ({{ accountStore.counts.all }})</n-button>
         <n-button :type="accountStore.filter === 'active' ? 'primary' : 'default'" @click="handleFilterChange('active')">{{ t('accounts.filterActive') }} ({{ accountStore.counts.active }})</n-button>
@@ -16,7 +25,7 @@
       </n-button-group>
       <n-button
         size="small"
-        type="warning"
+        type="primary"
         :loading="batchTesting"
         :disabled="accountStore.filter === 'unverified' && accountStore.counts.unverified === 0"
         @click="handleTestBatch"
@@ -41,11 +50,11 @@
       </template>
     </n-space>
 
-    <n-data-table
+    <AutoFitTable
+      style="margin-top: 0;"
       :columns="columns"
       :data="accountStore.accounts"
       :loading="accountStore.loading"
-      :bordered="false"
       :scroll-x="1200"
       :pagination="paginationConfig"
       :remote="true"
@@ -76,6 +85,10 @@
               <n-checkbox v-for="f in featureOptions" :key="f.value" :value="f.value" :label="f.label" />
             </n-space>
           </n-checkbox-group>
+        </n-form-item>
+        <n-form-item :label="t('accounts.workerPlan')">
+          <n-select v-model:value="form.worker_plan" :options="workerPlanOptions" style="width: 180px" />
+          <n-text depth="3" style="margin-left: 8px; font-size: 12px">{{ t('accounts.workerPlanHint') }}</n-text>
         </n-form-item>
       </n-form>
       <template #action>
@@ -156,6 +169,40 @@
       </template>
     </n-modal>
 
+    <n-modal v-model:show="showExportModal" preset="dialog" :title="t('accounts.exportModalTitle')" style="width: 560px; max-width: 95vw">
+      <n-space vertical :size="16">
+        <n-form label-placement="left" label-width="70">
+          <n-form-item :label="t('accounts.exportScope')">
+            <n-radio-group v-model:value="exportScope">
+              <n-space vertical :size="6">
+                <n-radio value="all">{{ t('accounts.exportScopeAll', { count: accountStore.counts.all }) }}</n-radio>
+                <n-radio value="filtered">{{ t('accounts.exportScopeFiltered', { count: accountStore.total }) }}</n-radio>
+                <n-radio value="selected" :disabled="checkedRowKeys.length === 0">
+                  {{ t('accounts.exportScopeSelected', { count: checkedRowKeys.length }) }}
+                </n-radio>
+              </n-space>
+            </n-radio-group>
+          </n-form-item>
+          <n-form-item :label="t('accounts.exportCredentials')">
+            <n-switch v-model:value="exportIncludeCredentials" />
+          </n-form-item>
+        </n-form>
+        <n-alert v-if="exportIncludeCredentials" type="warning" :bordered="false">
+          {{ t('accounts.exportCredentialsWarning') }}
+        </n-alert>
+        <n-alert v-if="exportIncludeCredentials" type="info" :bordered="false">
+          {{ t('accounts.exportImportHint') }}
+        </n-alert>
+        <n-alert v-if="!exportIncludeCredentials" type="info" :bordered="false">
+          {{ t('accounts.exportNoCredentialsHint') }}
+        </n-alert>
+      </n-space>
+      <template #action>
+        <n-button @click="showExportModal = false">{{ t('common.cancel') }}</n-button>
+        <n-button type="primary" :loading="exporting" @click="handleExport">{{ t('accounts.exportCsv') }}</n-button>
+      </template>
+    </n-modal>
+
     <n-modal v-model:show="showBatchResultModal" preset="dialog" :title="t('accounts.batchResultTitle')" style="width: 700px; max-width: 95vw">
       <n-space vertical :size="16">
         <n-space>
@@ -208,15 +255,6 @@
             <n-descriptions-item v-if="credData.auth_type === 'global_key'" :label="t('accounts.apiKey')">
               <n-input
                 :value="credData.api_key || ''"
-                type="password"
-                show-password-on="click"
-                readonly
-                :style="{ fontFamily: 'monospace' }"
-              />
-            </n-descriptions-item>
-            <n-descriptions-item v-if="credData.password" :label="t('accounts.loginPassword')">
-              <n-input
-                :value="credData.password"
                 type="password"
                 show-password-on="click"
                 readonly
@@ -309,13 +347,14 @@
 </template>
 
 <script setup lang="ts">
-import { ref, h, computed, onMounted } from 'vue';
+import { ref, h, computed, onMounted, onBeforeUnmount } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { NButton, NSpace, NProgress, NTag, NDropdown, useMessage } from 'naive-ui';
 import type { DataTableColumns } from 'naive-ui';
 import type { UploadFileInfo } from 'naive-ui';
 import { useAccountStore } from '../stores/accountStore';
-import { accountsApi } from '../api/accounts';
+import AutoFitTable from '../components/AutoFitTable.vue';
+import { accountsApi, type AccountExportParams } from '../api/accounts';
 import { dialog } from '../utils/discreteApi';
 import { settingsApi } from '../api/settings';
 
@@ -338,6 +377,12 @@ const importing = ref(false);
 const skipVerify = ref(false);
 const importFileList = ref<UploadFileInfo[]>([]);
 const importResult = ref<{ summary: { total: number; success: number; skipped: number; error: number }; results: Array<{ email: string; name: string; status: 'success' | 'skipped' | 'error'; message?: string }> } | null>(null);
+
+// 导出 CSV
+const showExportModal = ref(false);
+const exporting = ref(false);
+const exportScope = ref<'all' | 'filtered' | 'selected'>('all');
+const exportIncludeCredentials = ref(false);
 const editingAccountId = ref<number | null>(null);
 const editFeatures = ref<string[]>([]);
 
@@ -349,6 +394,9 @@ const searchInput = ref('');
 
 // Worker 平台不支持代理
 const isWorkerPlatform = ref(false);
+
+// 演示（Demo）部署：配置了 DEMO_ACCOUNT_IDS 即视为演示实例，禁用导出
+const isDemoMode = ref(false);
 
 // 批量操作状态
 const checkedRowKeys = ref<number[]>([]);
@@ -390,7 +438,6 @@ const credData = ref<{
   email: string | null;
   api_token: string | null;
   api_key: string | null;
-  password: string | null;
   proxy_url: string;
   proxy_enabled: number;
 } | null>(null);
@@ -440,6 +487,10 @@ function handleSearchInput(val: string) {
   }, 400);
 }
 
+onBeforeUnmount(() => {
+  if (searchTimer) clearTimeout(searchTimer);
+});
+
 const featureOptions = computed(() => [
   { label: t('accounts.workersAi'), value: 'ai' },
   { label: t('accounts.workersPages'), value: 'workers' },
@@ -463,6 +514,7 @@ const form = ref({
   api_key: '',
   email: '',
   features: ['ai', 'workers', 'browser_render', 'dns', 'storage'] as string[],
+  worker_plan: 'free',
 });
 
 const authTypeOptions = computed(() => [
@@ -470,8 +522,15 @@ const authTypeOptions = computed(() => [
   { label: t('accounts.authTypeKey'), value: 'global_key' },
 ]);
 
+// 账号的 Cloudflare Workers 计划类型：付费模型只路由到 paid/enterprise 账号（不标即视为免费）
+const workerPlanOptions = computed(() => [
+  { label: t('accounts.planFree'), value: 'free' },
+  { label: t('accounts.planPaid'), value: 'paid' },
+  { label: t('accounts.planEnterprise'), value: 'enterprise' },
+]);
+
 function resetForm() {
-  form.value = { name: '', auth_type: 'token', api_token: '', api_key: '', email: '', features: ['ai', 'workers', 'browser_render', 'dns', 'storage'] };
+  form.value = { name: '', auth_type: 'token', api_token: '', api_key: '', email: '', features: ['ai', 'workers', 'browser_render', 'dns', 'storage'], worker_plan: 'free' };
 }
 
 async function handleSubmit() {
@@ -482,7 +541,7 @@ async function handleSubmit() {
   submitting.value = true;
   try {
     const { features, ...rest } = form.value;
-    const payload: any = { name: rest.name, auth_type: rest.auth_type };
+    const payload: any = { name: rest.name, auth_type: rest.auth_type, worker_plan: rest.worker_plan };
     // 仅发送用户实际填写的凭证字段；空串一律剔除，避免覆盖原凭证
     if (rest.auth_type === 'token') {
       if (rest.api_token) payload.api_token = rest.api_token;
@@ -516,6 +575,7 @@ function openAccountEditor(row: any) {
     api_key: '',
     email: '',
     features: parseFeatures(row.enabled_features),
+    worker_plan: row.worker_plan || 'free',
   };
   showAddModal.value = true;
 }
@@ -734,6 +794,71 @@ async function handleImport() {
   }
 }
 
+function openExportModal() {
+  if (isDemoMode.value) {
+    message.warning(t('accounts.exportDemoDisabled'));
+    return;
+  }
+  // 有选中项时默认导出选中，否则默认全量
+  exportScope.value = checkedRowKeys.value.length > 0 ? 'selected' : 'all';
+  showExportModal.value = true;
+}
+
+function exportFilenameStamp(): string {
+  const d = new Date();
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+}
+
+async function handleExport() {
+  const scope = exportScope.value;
+  if (scope === 'selected' && checkedRowKeys.value.length === 0) {
+    message.warning(t('accounts.msg.exportNoSelection'));
+    return;
+  }
+  if (scope === 'filtered' && accountStore.total === 0) {
+    message.warning(t('accounts.msg.exportEmpty'));
+    return;
+  }
+  if (scope === 'all' && accountStore.counts.all === 0) {
+    message.warning(t('accounts.msg.exportEmpty'));
+    return;
+  }
+
+  exporting.value = true;
+  try {
+    const params: AccountExportParams = { includeCredentials: exportIncludeCredentials.value };
+    if (scope === 'selected') {
+      params.ids = checkedRowKeys.value.slice();
+    } else if (scope === 'filtered') {
+      params.filter = accountStore.filter;
+      params.search = accountStore.search;
+    }
+    const blob = await accountStore.exportCsv(params);
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `cf-manager-accounts-${exportFilenameStamp()}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+    showExportModal.value = false;
+    message.success(t('accounts.msg.exportSuccess'));
+  } catch (e: any) {
+    // 请求标记了 _silent，此处统一提示；失败响应为 JSON Blob，需解析出真实错误信息
+    let msg = e?.errorMessage || t('accounts.msg.exportFailed');
+    const data = e?.response?.data;
+    if (data instanceof Blob) {
+      try {
+        const parsed = JSON.parse(await data.text());
+        msg = parsed?.error?.message || parsed?.message || msg;
+      } catch { /* 非 JSON 响应，保留原提示 */ }
+    }
+    message.error(msg);
+  } finally {
+    exporting.value = false;
+  }
+}
+
 const importResultColumns = computed<DataTableColumns<any>>(() => [
   { title: t('accounts.table.email'), key: 'email', width: 220, ellipsis: { tooltip: true } },
   { title: t('accounts.table.accountNameShort'), key: 'name', width: 140 },
@@ -761,13 +886,19 @@ const columns = computed<DataTableColumns<any>>(() => {
   { type: 'selection', width: 40, fixed: 'left' },
   { title: 'ID', key: 'id', width: 60 },
   { title: t('accounts.table.name'), key: 'name', width: 150 },
-  { title: 'Account ID', key: 'account_id', width: 180, ellipsis: { tooltip: true }, render: (row) => row.account_id || '-' },
+  { title: 'Account ID', key: 'account_id', width: 180, ellipsis: { tooltip: true }, render: (row) => h('span', { style: { fontFamily: 'var(--mono)', fontSize: '12px', color: 'var(--app-text-secondary)' } }, row.account_id || '-') },
   { title: t('accounts.table.authType'), key: 'auth_type', width: 120, render: (row) => h(NTag, { size: 'small', type: row.auth_type === 'token' ? 'info' : 'warning' }, { default: () => row.auth_type === 'token' ? 'Token' : 'Key' }) },
+  { title: t('accounts.workerPlan'), key: 'worker_plan', width: 90, render: (row) => {
+    // 未标注（空）与 'free' 都按免费处理；付费模型只会路由到「付费/企业」账号
+    const plan = row.worker_plan === 'paid' || row.worker_plan === 'enterprise' ? row.worker_plan : 'free';
+    const labelKey = plan === 'paid' ? 'accounts.planPaid' : plan === 'enterprise' ? 'accounts.planEnterprise' : 'accounts.planFree';
+    return h(NTag, { size: 'small', type: plan === 'free' ? 'default' : 'success', bordered: false }, { default: () => t(labelKey) });
+  }},
   ];
   // Worker 平台不支持代理，隐藏代理列
   if (!isWorkerPlatform.value) {
     cols.push({ title: t('accounts.table.proxy'), key: 'proxy_url', width: 80, align: 'center', render: (row) => {
-      if (!row.proxy_url) return h('span', { style: { color: '#999', fontSize: '12px' } }, '—');
+      if (!row.proxy_url) return h('span', { style: { color: 'var(--app-text-muted)', fontSize: '12px' } }, '—');
       return row.proxy_enabled
         ? h(NTag, { size: 'small', type: 'success', bordered: false }, { default: () => t('common.enabled') })
         : h(NTag, { size: 'small', type: 'default', bordered: false }, { default: () => t('common.disabled') });
@@ -799,14 +930,14 @@ const columns = computed<DataTableColumns<any>>(() => {
   }},
   { title: t('accounts.table.aiQuota'), key: 'aiQuota', width: 160, render: (row) => {
     const quotaItem = accountStore.quota.find((q: any) => q.accountId === row.id);
-    if (!quotaItem || !quotaItem.resources) return h('span', { style: { color: '#999', fontSize: '12px' } }, '—');
+    if (!quotaItem || !quotaItem.resources) return h('span', { style: { color: 'var(--app-text-muted)', fontSize: '12px' } }, '—');
     const aiResource = quotaItem.resources.find((r: any) => r.resource === 'ai_neurons');
-    if (!aiResource) return h('span', { style: { color: '#999', fontSize: '12px' } }, '—');
+    if (!aiResource) return h('span', { style: { color: 'var(--app-text-muted)', fontSize: '12px' } }, '—');
     const exhausted = aiResource.exhausted;
     const pct = Math.min(100, Math.round(((aiResource.count || 0) / (aiResource.limit || 1)) * 100));
     return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px', minWidth: '100px' } }, [
       h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px' } }, [
-        h('span', { style: { fontSize: '12px', color: exhausted ? '#e03050' : '#666' } }, `${pct}%`),
+        h('span', { style: { fontSize: '12px', color: exhausted ? 'var(--theme-error)' : 'var(--app-text-secondary)' } }, `${pct}%`),
         exhausted
           ? h(NTag, { size: 'small', type: 'error', bordered: false }, { default: () => t('accounts.table.exhausted') })
           : null,
@@ -835,7 +966,7 @@ const columns = computed<DataTableColumns<any>>(() => {
         ...(isWorkerPlatform.value ? [] : [{ label: t('accounts.table.setProxy'), key: 'proxy', disabled: !!row.is_demo }]),
         ...(isExhausted ? [{ label: t('accounts.table.clearExhausted'), key: 'clearExhausted', disabled: !!row.is_demo }] : []),
         { type: 'divider' as const, key: 'd' },
-        { label: t('accounts.table.deleteAccount'), key: 'delete', disabled: !!row.is_demo, props: { style: 'color: var(--n-error-color)' } },
+        { label: t('accounts.table.deleteAccount'), key: 'delete', disabled: !!row.is_demo, props: { style: 'color: var(--theme-error)' } },
       ];
       return h(NSpace, { size: 4 }, {
         default: () => [
@@ -853,10 +984,11 @@ const columns = computed<DataTableColumns<any>>(() => {
 
 onMounted(async () => {
   accountStore.fetchAccounts();
-  // 检测运行平台（Worker 平台不支持代理功能）
+  // 检测运行平台（Worker 平台不支持代理功能）与演示模式（禁用导出）
   try {
     const { data } = await settingsApi.get();
     isWorkerPlatform.value = data.platform === 'cloudflare-workers';
+    isDemoMode.value = !!data.demo_account_ids;
   } catch { /* 忽略 */ }
 });
 </script>

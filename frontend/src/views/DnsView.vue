@@ -27,10 +27,10 @@
       />
     </n-space>
 
-    <n-grid :cols="24" :x-gap="12" :y-gap="12" responsive="screen" item-responsive>
+    <n-grid class="dns-grid-container" :cols="24" :x-gap="12" :y-gap="12" responsive="screen" item-responsive>
       <!-- 左侧域名列表 -->
-      <n-gi span="24 m:7">
-        <n-card size="small" style="height: 100%">
+      <n-gi span="24 m:7" class="dns-grid-col">
+        <n-card size="small" class="dns-left-card" content-style="display: flex; flex-direction: column; flex: 1; min-height: 0; padding: 12px;">
           <template #header>
             <n-space align="center" justify="space-between" style="width: 100%">
               <span>{{ t('dns.domainList') }}</span>
@@ -50,90 +50,93 @@
             </n-button>
           </template>
 
-          <n-spin :show="dnsStore.loading">
-            <!-- 所有账户模式：分组折叠 -->
-            <template v-if="selectedAccount === '__all__'">
-              <n-collapse v-if="groupedDomains.length > 0" :default-expanded-names="expandedGroups">
-                <n-collapse-item
-                  v-for="group in groupedDomains"
-                  :key="group.accountName"
-                  :name="group.accountName"
-                >
-                  <template #header>
-                    <n-space align="center" :size="4">
-                      <span>{{ group.accountName }}</span>
-                      <n-text depth="3" style="font-size: 12px">({{ group.domains.length }})</n-text>
-                    </n-space>
-                  </template>
-                  <n-list hoverable clickable>
-                    <n-list-item
-                      v-for="d in group.domains"
-                      :key="d.name"
-                      @click="selectDomain(d.name)"
-                      :style="{ background: dnsStore.currentDomain === d.name ? 'var(--n-color-hover)' : '' }"
-                    >
-                      <div style="display: flex; align-items: flex-start; gap: 8px; width: 100%">
-                        <n-checkbox
-                          v-if="!isDemoDomain(d)"
-                          :checked="selectedDomains.has(d.name)"
-                          @update:checked="(v: boolean) => toggleDomainSelect(d.name, v)"
-                          @click.stop
-                        />
-                        <div style="flex: 1; min-width: 0">
-                          <div style="font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">{{ d.name }}</div>
-                          <n-space align="center" :size="4" style="margin-top: 2px">
-                            <span :style="{ color: statusColor(d.status), fontSize: '11px' }">●</span>
-                            <n-text depth="3" style="font-size: 11px">{{ statusLabel(d.status) }}</n-text>
-                            <n-text depth="3" style="font-size: 11px">· {{ d.accountName }}</n-text>
-                          </n-space>
-                        </div>
-                      </div>
-                    </n-list-item>
-                  </n-list>
-                </n-collapse-item>
-              </n-collapse>
-            </template>
-
-            <!-- 单账户模式：平铺列表 -->
-            <template v-else>
-              <n-list v-if="filteredDomains.length > 0" hoverable clickable>
-                <n-list-item
-                  v-for="d in filteredDomains"
-                  :key="d.name"
-                  @click="selectDomain(d.name)"
-                  :style="{ background: dnsStore.currentDomain === d.name ? 'var(--n-color-hover)' : '' }"
-                >
-                  <div style="display: flex; align-items: flex-start; gap: 8px; width: 100%">
-                    <n-checkbox
-                      v-if="!isDemoDomain(d)"
-                      :checked="selectedDomains.has(d.name)"
-                      @update:checked="(v: boolean) => toggleDomainSelect(d.name, v)"
-                      @click.stop
-                    />
-                    <div style="flex: 1; min-width: 0">
-                      <div style="font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">{{ d.name }}</div>
-                      <n-space align="center" :size="4" style="margin-top: 2px">
-                        <span :style="{ color: statusColor(d.status), fontSize: '11px' }">●</span>
-                        <n-text depth="3" style="font-size: 11px">{{ statusLabel(d.status) }}</n-text>
+          <!-- 域名列表滚动容器：n-spin 的包裹层需参与 flex 链，否则内容溢出后无法滚动 -->
+          <div class="dns-list-scroll">
+            <n-spin :show="dnsStore.loading">
+              <!-- 所有账户模式：分组折叠 -->
+              <template v-if="selectedAccount === '__all__'">
+                <n-collapse v-if="groupedDomains.length > 0" :default-expanded-names="expandedGroups">
+                  <n-collapse-item
+                    v-for="group in groupedDomains"
+                    :key="group.accountName"
+                    :name="group.accountName"
+                  >
+                    <template #header>
+                      <n-space align="center" :size="4">
+                        <span>{{ group.accountName }}</span>
+                        <n-text depth="3" style="font-size: 12px">({{ group.domains.length }})</n-text>
                       </n-space>
-                    </div>
-                  </div>
-                </n-list-item>
-              </n-list>
-            </template>
-
-            <n-empty v-if="!dnsStore.loading && filteredDomains.length === 0" :description="t('dns.noDomain')" style="margin: 20px 0">
-              <template #extra>
-                <n-button size="small" type="primary" @click="showAddDomainModal = true">{{ t('dns.addDomainBtn') }}</n-button>
+                    </template>
+                    <n-list hoverable clickable>
+                      <n-list-item
+                        v-for="d in group.domains"
+                        :key="d.name"
+                        @click="selectDomain(d.name)"
+                        :style="{ background: dnsStore.currentDomain === d.name ? 'var(--n-color-hover)' : '' }"
+                      >
+                        <div style="display: flex; align-items: flex-start; gap: 8px; width: 100%">
+                          <n-checkbox
+                            v-if="!isDemoDomain(d)"
+                            :checked="selectedDomains.has(d.name)"
+                            @update:checked="(v: boolean) => toggleDomainSelect(d.name, v)"
+                            @click.stop
+                          />
+                          <div style="flex: 1; min-width: 0">
+                            <div style="font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">{{ d.name }}</div>
+                            <n-space align="center" :size="4" style="margin-top: 2px">
+                              <span :style="{ color: statusColor(d.status), fontSize: '11px' }">●</span>
+                              <n-text depth="3" style="font-size: 11px">{{ statusLabel(d.status) }}</n-text>
+                              <n-text depth="3" style="font-size: 11px">· {{ d.accountName }}</n-text>
+                            </n-space>
+                          </div>
+                        </div>
+                      </n-list-item>
+                    </n-list>
+                  </n-collapse-item>
+                </n-collapse>
               </template>
-            </n-empty>
-          </n-spin>
+
+              <!-- 单账户模式：平铺列表 -->
+              <template v-else>
+                <n-list v-if="filteredDomains.length > 0" hoverable clickable>
+                  <n-list-item
+                    v-for="d in filteredDomains"
+                    :key="d.name"
+                    @click="selectDomain(d.name)"
+                    :style="{ background: dnsStore.currentDomain === d.name ? 'var(--n-color-hover)' : '' }"
+                  >
+                    <div style="display: flex; align-items: flex-start; gap: 8px; width: 100%">
+                      <n-checkbox
+                        v-if="!isDemoDomain(d)"
+                        :checked="selectedDomains.has(d.name)"
+                        @update:checked="(v: boolean) => toggleDomainSelect(d.name, v)"
+                        @click.stop
+                      />
+                      <div style="flex: 1; min-width: 0">
+                        <div style="font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">{{ d.name }}</div>
+                        <n-space align="center" :size="4" style="margin-top: 2px">
+                          <span :style="{ color: statusColor(d.status), fontSize: '11px' }">●</span>
+                          <n-text depth="3" style="font-size: 11px">{{ statusLabel(d.status) }}</n-text>
+                        </n-space>
+                      </div>
+                    </div>
+                  </n-list-item>
+                </n-list>
+              </template>
+
+              <n-empty v-if="!dnsStore.loading && filteredDomains.length === 0" :description="t('dns.noDomain')" style="margin: 20px 0">
+                <template #extra>
+                  <n-button size="small" type="primary" @click="showAddDomainModal = true">{{ t('dns.addDomainBtn') }}</n-button>
+                </template>
+              </n-empty>
+            </n-spin>
+          </div>
         </n-card>
       </n-gi>
 
       <!-- 右侧详情面板 -->
-      <n-gi span="24 m:17">
-        <n-card v-if="dnsStore.currentDomain" size="small">
+      <n-gi span="24 m:17" class="dns-grid-col">
+        <n-card v-if="dnsStore.currentDomain" size="small" class="dns-right-card" content-style="display: flex; flex-direction: column; flex: 1; min-height: 0; padding: 12px;">
           <template #header>
             <n-space align="center">
               <span>{{ dnsStore.currentDomain }}</span>
@@ -141,18 +144,35 @@
             </n-space>
           </template>
 
-          <n-tabs v-model:value="activeTab" type="line" @update:value="onTabChange">
+          <n-tabs
+            v-model:value="activeTab"
+            type="line"
+            @update:value="onTabChange"
+            class="dns-tabs"
+            pane-wrapper-style="display: flex; flex-direction: column; flex: 1; min-height: 0;"
+            pane-style="display: flex; flex-direction: column; flex: 1; min-height: 0;"
+          >
             <!-- Tab 1: DNS 记录 -->
             <n-tab-pane name="records" :tab="t('dns.records')">
-              <n-space justify="end" style="margin-bottom: 12px">
-                <n-button size="small" type="primary" @click="showAddRecordModal = true">{{ t('dns.addRecord') }}</n-button>
-              </n-space>
-              <n-data-table
+              <n-alert
+                v-if="dnsStore.recordsError"
+                type="warning"
+                :bordered="false"
+                :show-icon="true"
+                closable
+                style="margin-bottom: 8px; flex-shrink: 0;"
+                @close="dnsStore.recordsError = ''"
+              >
+                {{ dnsStore.recordsError }}
+              </n-alert>
+              <div style="display: flex; justify-content: flex-end; margin-bottom: 8px; flex-shrink: 0;">
+                <n-button size="small" type="primary" @click="openAddRecordModal">{{ t('dns.addRecord') }}</n-button>
+              </div>
+              <AutoFitTable
+                style="flex: 1 1 0%; min-height: 0; margin-top: 0;"
                 :columns="recordColumns"
                 :data="dnsStore.records"
                 :loading="dnsStore.loading"
-                size="small"
-                :bordered="false"
                 :scroll-x="680"
                 :pagination="{ pageSize: 20 }"
               />
@@ -160,80 +180,134 @@
 
             <!-- Tab 2: Zone 设置 -->
             <n-tab-pane name="settings" :tab="t('dns.zoneSettings')">
+              <n-alert
+                v-if="dnsStore.settingsError"
+                type="warning"
+                :bordered="false"
+                :show-icon="true"
+                closable
+                style="margin-bottom: 8px; flex-shrink: 0;"
+                @close="dnsStore.settingsError = ''"
+              >
+                {{ dnsStore.settingsError }}
+              </n-alert>
               <n-spin :show="dnsStore.settingsLoading">
-                <n-form label-placement="left" label-width="140" :disabled="dnsStore.settingsLoading">
-                  <n-divider>{{ t('dns.sslTls') }}</n-divider>
-                  <n-form-item :label="t('dns.sslMode')">
-                    <n-select v-model:value="zoneForm.ssl" :options="sslOptions" />
-                  </n-form-item>
-                  <n-form-item :label="t('dns.alwaysHttps')">
-                    <n-switch v-model:value="zoneForm.always_use_https" :checked-value="'on'" :unchecked-value="'off'" />
-                  </n-form-item>
-                  <n-form-item :label="t('dns.autoHttpsRewrite')">
-                    <n-switch v-model:value="zoneForm.automatic_https_rewrites" :checked-value="'on'" :unchecked-value="'off'" />
-                  </n-form-item>
-                  <n-form-item :label="t('dns.securityLevel')">
-                    <n-select v-model:value="zoneForm.security_level" :options="securityOptions" />
-                  </n-form-item>
+                <div class="dns-tab-form-scroll">
+                  <n-grid :cols="24" :x-gap="16" :y-gap="16" responsive="screen" item-responsive>
+                    <!-- 左列：SSL/TLS 安全配置 -->
+                    <n-gi span="24 m:12">
+                      <div class="settings-group-card">
+                        <div class="group-card-header">
+                          <span class="group-card-icon">🔒</span>
+                          <span class="group-card-title">{{ t('dns.sslTls') }}</span>
+                        </div>
+                        <n-form label-placement="left" label-width="120" size="small" :disabled="dnsStore.settingsLoading">
+                          <n-form-item :label="t('dns.sslMode')">
+                            <n-select v-model:value="zoneForm.ssl" :options="sslOptions" />
+                          </n-form-item>
+                          <n-form-item :label="t('dns.alwaysHttps')">
+                            <n-switch v-model:value="zoneForm.always_use_https" :checked-value="'on'" :unchecked-value="'off'" />
+                          </n-form-item>
+                          <n-form-item :label="t('dns.autoHttpsRewrite')">
+                            <n-switch v-model:value="zoneForm.automatic_https_rewrites" :checked-value="'on'" :unchecked-value="'off'" />
+                          </n-form-item>
+                          <n-form-item :label="t('dns.securityLevel')">
+                            <n-select v-model:value="zoneForm.security_level" :options="securityOptions" />
+                          </n-form-item>
+                        </n-form>
+                      </div>
+                    </n-gi>
 
-                  <n-divider>{{ t('dns.performance') }}</n-divider>
-                  <n-form-item :label="t('dns.autoMinify')">
-                    <n-space>
-                      <n-checkbox v-model:checked="minifyJs">JS</n-checkbox>
-                      <n-checkbox v-model:checked="minifyCss">CSS</n-checkbox>
-                      <n-checkbox v-model:checked="minifyHtml">HTML</n-checkbox>
-                    </n-space>
-                  </n-form-item>
-                  <n-form-item :label="t('dns.brotli')">
-                    <n-switch v-model:value="zoneForm.brotli" :checked-value="'on'" :unchecked-value="'off'" />
-                  </n-form-item>
-                  <n-form-item :label="t('dns.zeroRtt')">
-                    <n-switch v-model:value="zoneForm.zero_rtt" :checked-value="'on'" :unchecked-value="'off'" />
-                  </n-form-item>
+                    <!-- 右列：性能与传输优化 -->
+                    <n-gi span="24 m:12">
+                      <div class="settings-group-card">
+                        <div class="group-card-header">
+                          <span class="group-card-icon">⚡</span>
+                          <span class="group-card-title">{{ t('dns.performance') }}</span>
+                        </div>
+                        <n-form label-placement="left" label-width="120" size="small" :disabled="dnsStore.settingsLoading">
+                          <n-form-item :label="t('dns.autoMinify')">
+                            <n-space :size="12">
+                              <n-checkbox v-model:checked="minifyJs">JS</n-checkbox>
+                              <n-checkbox v-model:checked="minifyCss">CSS</n-checkbox>
+                              <n-checkbox v-model:checked="minifyHtml">HTML</n-checkbox>
+                            </n-space>
+                          </n-form-item>
+                          <n-form-item :label="t('dns.brotli')">
+                            <n-switch v-model:value="zoneForm.brotli" :checked-value="'on'" :unchecked-value="'off'" />
+                          </n-form-item>
+                          <n-form-item :label="t('dns.zeroRtt')">
+                            <n-switch v-model:value="zoneForm.zero_rtt" :checked-value="'on'" :unchecked-value="'off'" />
+                          </n-form-item>
+                        </n-form>
+                      </div>
+                    </n-gi>
+                  </n-grid>
 
-                  <n-space justify="end">
+                  <div class="settings-action-bar">
+                    <n-text depth="3" style="font-size: 12px">{{ t('dns.saveSettingsHint', '修改配置后点击右侧保存即时生效') }}</n-text>
                     <n-button type="primary" :loading="savingSettings" @click="handleSaveSettings">{{ t('dns.saveSettings') }}</n-button>
-                  </n-space>
-                </n-form>
+                  </div>
+                </div>
               </n-spin>
             </n-tab-pane>
 
             <!-- Tab 3: 缓存与状态 -->
             <n-tab-pane name="cache" :tab="t('dns.cacheAndStatus')">
-              <n-form label-placement="left" label-width="140">
-                <n-divider>{{ t('dns.cacheSettings') }}</n-divider>
-                <n-form-item :label="t('dns.cacheLevel')">
-                  <n-select v-model:value="zoneForm.cache_level" :options="cacheLevelOptions" />
-                </n-form-item>
-                <n-form-item :label="t('dns.browserCacheTtl')">
-                  <n-select v-model:value="zoneForm.browser_cache_ttl" :options="browserTtlOptions" />
-                </n-form-item>
-                <n-form-item :label="t('dns.devMode')">
-                  <n-switch v-model:value="zoneForm.development_mode" :checked-value="'on'" :unchecked-value="'off'" />
-                  <n-text depth="3" style="margin-left: 12px; font-size: 12px">{{ t('dns.devModeHint') }}</n-text>
-                </n-form-item>
+              <div class="dns-tab-form-scroll">
+                <n-grid :cols="24" :x-gap="16" :y-gap="16" responsive="screen" item-responsive>
+                  <!-- 左列：缓存策略设置 -->
+                  <n-gi span="24 m:12">
+                    <div class="settings-group-card">
+                      <div class="group-card-header">
+                        <span class="group-card-icon">⚡</span>
+                        <span class="group-card-title">{{ t('dns.cacheSettings') }}</span>
+                      </div>
+                      <n-form label-placement="left" label-width="120" size="small">
+                        <n-form-item :label="t('dns.cacheLevel')">
+                          <n-select v-model:value="zoneForm.cache_level" :options="cacheLevelOptions" />
+                        </n-form-item>
+                        <n-form-item :label="t('dns.browserCacheTtl')">
+                          <n-select v-model:value="zoneForm.browser_cache_ttl" :options="browserTtlOptions" />
+                        </n-form-item>
+                        <n-form-item :label="t('dns.devMode')">
+                          <n-space align="center">
+                            <n-switch v-model:value="zoneForm.development_mode" :checked-value="'on'" :unchecked-value="'off'" />
+                            <n-text depth="3" style="font-size: 12px">{{ t('dns.devModeHint') }}</n-text>
+                          </n-space>
+                        </n-form-item>
+                      </n-form>
+                    </div>
+                  </n-gi>
 
-                <n-divider>{{ t('dns.purgeCache') }}</n-divider>
-                <n-form-item :label="t('dns.purgeMethod')">
-                  <n-space vertical style="width: 100%">
-                    <n-popconfirm @positive-click="handlePurgeAll">
-                      <template #trigger>
-                        <n-button size="small" type="warning">{{ t('dns.purgeAll') }}</n-button>
-                      </template>
-                      {{ t('dns.purgeAllConfirm') }}
-                    </n-popconfirm>
-                    <n-button size="small" @click="showUrlPurge = !showUrlPurge">{{ showUrlPurge ? t('dns.collapse') : t('dns.purgeByUrl') }}</n-button>
-                    <template v-if="showUrlPurge">
-                      <n-input
-                        v-model:value="purgeUrls"
-                        type="textarea"
-                        :placeholder="t('dns.purgeUrlPlaceholder')"
-                        :rows="4"
-                      />
-                      <n-button size="small" type="primary" :loading="purging" @click="handlePurgeUrls">{{ t('dns.purgeSpecifiedUrl') }}</n-button>
-                    </template>
-                  </n-space>
-                </n-form-item>
+                  <!-- 右列：缓存清理与状态 -->
+                  <n-gi span="24 m:12">
+                    <div class="settings-group-card">
+                      <div class="group-card-header">
+                        <span class="group-card-icon">🧹</span>
+                        <span class="group-card-title">{{ t('dns.purgeCache') }}</span>
+                      </div>
+                      <n-form label-placement="left" label-width="100" size="small">
+                        <n-form-item :label="t('dns.purgeMethod')">
+                          <n-space align="center">
+                            <n-popconfirm @positive-click="handlePurgeAll">
+                              <template #trigger>
+                                <n-button size="small" type="warning">{{ t('dns.purgeAll') }}</n-button>
+                              </template>
+                              {{ t('dns.purgeAllConfirm') }}
+                            </n-popconfirm>
+                            <n-button size="small" @click="showUrlPurge = !showUrlPurge">{{ showUrlPurge ? t('dns.collapse') : t('dns.purgeByUrl') }}</n-button>
+                          </n-space>
+                        </n-form-item>
+                        <div v-if="showUrlPurge" style="margin-bottom: 12px;">
+                          <n-input
+                            v-model:value="purgeUrls"
+                            type="textarea"
+                            :placeholder="t('dns.purgeUrlPlaceholder')"
+                            :rows="3"
+                          />
+                          <n-button size="small" type="primary" :loading="purging" @click="handlePurgeUrls" style="margin-top: 8px;">{{ t('dns.purgeSpecifiedUrl') }}</n-button>
+                        </div>
 
                 <n-divider>{{ t('dns.zoneStatus') }}</n-divider>
                 <n-form-item :label="t('dns.currentStatus')">
@@ -260,23 +334,32 @@
                       {{ t('dns.pauseWarning') }}
                     </template>
                   </n-popconfirm>
-                </n-form-item>
-              </n-form>
+                        </n-form-item>
+                      </n-form>
+                    </div>
+                  </n-gi>
+                </n-grid>
+
+                <div class="settings-action-bar" style="margin-top: 16px;">
+                  <n-text depth="3" style="font-size: 12px">{{ t('dns.saveSettingsHint', '修改配置后点击右侧保存即时生效') }}</n-text>
+                  <n-button type="primary" :loading="savingSettings" @click="handleSaveSettings">{{ t('dns.saveSettings') }}</n-button>
+                </div>
+              </div>
             </n-tab-pane>
           </n-tabs>
         </n-card>
 
-        <n-card v-else size="small">
+        <n-card v-else size="small" class="dns-right-card" content-style="display: flex; align-items: center; justify-content: center; flex: 1; min-height: 0;">
           <n-empty :description="t('dns.selectFromLeft')" style="margin: 40px 0" />
         </n-card>
       </n-gi>
     </n-grid>
 
     <!-- 添加 DNS 记录 Modal -->
-    <n-modal v-model:show="showAddRecordModal" preset="dialog" :title="t('dns.addRecordModalTitle')" style="width: 520px; max-width: 95vw">
+    <n-modal v-model:show="showAddRecordModal" preset="dialog" :title="editingRecordId ? t('dns.editRecordModalTitle') : t('dns.addRecordModalTitle')" style="width: 520px; max-width: 95vw">
       <n-form ref="recordFormRef" :model="newRecord" :rules="recordRules" label-placement="left" label-width="80">
         <n-form-item :label="t('dns.recordType')" path="type">
-          <n-select v-model:value="newRecord.type" :options="typeOptions" />
+          <n-select v-model:value="newRecord.type" :options="typeOptions" :disabled="!!editingRecordId" />
         </n-form-item>
         <n-form-item :label="t('dns.recordName')" path="name">
           <n-input v-model:value="newRecord.name" :placeholder="t('dns.recordNamePlaceholder')" />
@@ -288,7 +371,10 @@
           <n-input v-model:value="newRecord.content" :placeholder="t('dns.recordContentPlaceholder')" />
         </n-form-item>
         <n-form-item :label="t('dns.ttl')">
-          <n-input-number v-model:value="newRecord.ttl" :min="60" :max="86400" />
+          <n-space align="center">
+            <n-input-number v-model:value="newRecord.ttl" :min="60" :max="86400" :disabled="newRecord.proxied" />
+            <n-text v-if="newRecord.proxied" depth="3" style="font-size: 12px">{{ t('dns.ttlAutoHint') }}</n-text>
+          </n-space>
         </n-form-item>
         <n-form-item :label="t('dns.proxied')">
           <n-switch v-model:value="newRecord.proxied" />
@@ -296,7 +382,7 @@
       </n-form>
       <template #action>
         <n-button @click="showAddRecordModal = false">{{ t('common.cancel') }}</n-button>
-        <n-button type="primary" :loading="addingRecord" @click="handleAddRecord">{{ t('common.add') }}</n-button>
+        <n-button type="primary" :loading="addingRecord" @click="handleSubmitRecord">{{ editingRecordId ? t('common.save') : t('common.add') }}</n-button>
       </template>
     </n-modal>
 
@@ -362,6 +448,7 @@ import { NButton, NSwitch, NTag, NText, NCheckbox, useMessage, useDialog } from 
 import type { DataTableColumns, FormInst, FormRules } from 'naive-ui';
 import { useI18n } from 'vue-i18n';
 import { useDnsStore } from '../stores/dnsStore';
+import AutoFitTable from '../components/AutoFitTable.vue';
 import { dnsApi } from '../api/dns';
 import { accountsApi } from '../api/accounts';
 import { loadDemoAccounts, isDemoAccount } from '../utils/demoAccounts';
@@ -445,11 +532,11 @@ function isDemoDomain(d: any): boolean {
 
 function statusColor(status?: string): string {
   switch (status) {
-    case 'active': return 'var(--n-success-color, #18a058)';
-    case 'pending': return 'var(--n-warning-color, #f0a020)';
+    case 'active': return 'var(--theme-success)';
+    case 'pending': return 'var(--theme-warning)';
     case 'paused': return 'var(--n-text-color-disabled, #999)';
-    case 'moved': return 'var(--n-error-color, #d03050)';
-    case 'initializing': return 'var(--n-info-color, #2080f0)';
+    case 'moved': return 'var(--theme-error)';
+    case 'initializing': return 'var(--theme-info)';
     default: return 'var(--n-text-color-disabled, #999)';
   }
 }
@@ -497,6 +584,7 @@ async function onTabChange(tab: string) {
 // ===== DNS 记录 =====
 const showAddRecordModal = ref(false);
 const addingRecord = ref(false);
+const editingRecordId = ref<string | null>(null);
 const recordFormRef = ref<FormInst | null>(null);
 const newRecord = ref<any>({ type: 'A', name: '', content: '', ttl: 300, proxied: true, priority: 10 });
 const recordRules: FormRules = {
@@ -507,7 +595,35 @@ const recordRules: FormRules = {
 
 const typeOptions = ['A', 'AAAA', 'CNAME', 'MX', 'TXT', 'SRV', 'NS', 'PTR'].map(t => ({ label: t, value: t }));
 
-async function handleAddRecord() {
+// 关闭代理时，若 TTL 仍是「自动」（1），恢复为默认 300，避免输入框被 clamp 成 60
+watch(() => newRecord.value.proxied, (proxied) => {
+  if (!proxied && newRecord.value.ttl === 1) {
+    newRecord.value.ttl = 300;
+  }
+});
+
+function buildRecordPayload(): Record<string, any> {
+  const payload: Record<string, any> = {
+    type: newRecord.value.type,
+    name: newRecord.value.name,
+    content: newRecord.value.content,
+    // 代理（橙云）记录的 TTL 由 Cloudflare 强制为「自动」（1），忽略自定义值
+    ttl: newRecord.value.proxied ? 1 : newRecord.value.ttl,
+    proxied: newRecord.value.proxied,
+  };
+  if (newRecord.value.type === 'MX') {
+    payload.priority = newRecord.value.priority;
+  }
+  return payload;
+}
+
+function openAddRecordModal() {
+  editingRecordId.value = null;
+  newRecord.value = { type: 'A', name: '', content: '', ttl: 300, proxied: true, priority: 10 };
+  showAddRecordModal.value = true;
+}
+
+async function handleSubmitRecord() {
   if (!dnsStore.currentDomain) return;
   try {
     await recordFormRef.value?.validate();
@@ -516,13 +632,20 @@ async function handleAddRecord() {
   }
   addingRecord.value = true;
   try {
-    await dnsApi.createRecord(dnsStore.currentDomain, newRecord.value);
-    message.success(t('dns.msg.recordAdded'));
+    const payload = buildRecordPayload();
+    if (editingRecordId.value) {
+      await dnsApi.updateRecord(dnsStore.currentDomain, editingRecordId.value, payload);
+      message.success(t('dns.msg.recordUpdated'));
+    } else {
+      await dnsApi.createRecord(dnsStore.currentDomain, payload);
+      message.success(t('dns.msg.recordAdded'));
+    }
     showAddRecordModal.value = false;
+    editingRecordId.value = null;
     newRecord.value = { type: 'A', name: '', content: '', ttl: 300, proxied: true, priority: 10 };
     dnsStore.fetchRecords(dnsStore.currentDomain);
   } catch (err: any) {
-    message.error(err?.response?.data?.error?.message || t('dns.msg.addFailed'));
+    message.error(err?.response?.data?.error?.message || t('dns.msg.saveFailed'));
   } finally {
     addingRecord.value = false;
   }
@@ -584,8 +707,26 @@ const recordColumns: DataTableColumns<any> = [
   },
 ];
 
+// 将 Cloudflare 返回的完整 FQDN 名称转为相对名称（与新增时的填写习惯一致）
+function toRecordName(name: string, zone: string): string {
+  if (!name || !zone) return name || '';
+  // 根记录（name 等于 zone 本身）显示为 @
+  if (name === zone) return '@';
+  // 去掉 zone 后缀，例如 www.example.com -> www
+  if (name.endsWith(`.${zone}`)) return name.slice(0, -(zone.length + 1));
+  return name;
+}
+
 function handleEditRecord(row: any) {
-  newRecord.value = { ...row, priority: row.priority || 10 };
+  editingRecordId.value = row.id;
+  newRecord.value = {
+    type: row.type,
+    name: toRecordName(row.name, dnsStore.currentDomain),
+    content: row.content,
+    ttl: row.ttl,
+    proxied: row.proxied,
+    priority: row.priority || 10,
+  };
   showAddRecordModal.value = true;
 }
 
@@ -837,4 +978,193 @@ onMounted(async () => {
 </script>
 
 <style scoped>
+.dns-grid-container {
+  flex: 1 1 0%;
+  min-height: 0;
+  height: 100% !important;
+  /* minmax(0, 1fr)：行高严格受容器约束，避免列表内容把行撑高、撑出视口后被裁掉 */
+  grid-template-rows: minmax(0, 1fr) !important;
+  box-sizing: border-box;
+  overflow: hidden;
+}
+
+.dns-grid-col {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
+
+.dns-left-card {
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.dns-left-card :deep(.n-card__content) {
+  flex: 1 1 0%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  /* 滚动交给内层 .dns-list-scroll，避免滚动区域与外层高度链打架 */
+  overflow: hidden;
+}
+
+.dns-list-scroll {
+  flex: 1 1 0%;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-gutter: stable;
+  -webkit-overflow-scrolling: touch;
+}
+
+/* n-spin 的包裹层要参与 flex 链，否则列表内容会溢出卡片且滚不动（issue #66） */
+.dns-list-scroll :deep(.n-spin-container) {
+  min-height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+
+.dns-list-scroll :deep(.n-spin-content) {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.dns-right-card {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.dns-right-card :deep(.n-card__content) {
+  flex: 1 1 0%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.dns-tabs {
+  flex: 1 1 0%;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.dns-tabs :deep(.n-tab-pane) {
+  flex: 1 1 0%;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.dns-tabs :deep(.n-tabs-pane-wrapper) {
+  flex: 1 1 0%;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.dns-tab-form-scroll {
+  flex: 1 1 0%;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 6px;
+  padding-bottom: 16px;
+  display: flex;
+  flex-direction: column;
+}
+
+.settings-group-card {
+  background: var(--app-bg-secondary);
+  border: 1px solid var(--app-border-light);
+  border-radius: 12px;
+  padding: 16px;
+  height: 100%;
+  box-sizing: border-box;
+  transition: all 0.2s ease;
+}
+
+.settings-group-card:hover {
+  border-color: var(--theme-primary-hover);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.04);
+}
+
+.group-card-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 16px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--app-border-input);
+}
+
+.group-card-icon {
+  font-size: 16px;
+}
+
+.group-card-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--app-text-heading);
+}
+
+.dns-tab-form-scroll :deep(.n-form-item) {
+  margin-bottom: 12px !important;
+}
+
+.settings-action-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 16px;
+  padding: 12px 16px;
+  background: var(--glass-card-bg);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  border: 1px solid var(--glass-border);
+  border-radius: 10px;
+  box-shadow: var(--glass-shadow);
+}
+
+/* 窄屏（< m 断点 640px）左右两列改为上下堆叠：此时不再固定整页高度，
+   左侧域名列表随内容展开、由页面统一滚动，避免多账号分组被压在半屏内滚不动（issue #66） */
+@media (max-width: 640px) {
+  .dns-grid-container {
+    flex: 0 0 auto;
+    height: auto !important;
+    grid-template-rows: auto auto !important;
+    overflow: visible;
+  }
+
+  .dns-grid-col {
+    height: auto;
+  }
+
+  .dns-left-card {
+    height: auto;
+    overflow: visible;
+  }
+
+  .dns-left-card :deep(.n-card__content) {
+    flex: 0 0 auto;
+    overflow: visible;
+  }
+
+  .dns-list-scroll {
+    flex: 0 0 auto;
+    overflow: visible;
+  }
+
+  /* 右侧详情仍需确定高度，内部表格/设置表单才有滚动区 */
+  .dns-right-card {
+    height: 70vh;
+    min-height: 420px;
+  }
+}
 </style>

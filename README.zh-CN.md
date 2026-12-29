@@ -51,7 +51,7 @@
 | **应用商店** | 内置 Catalog 模板市场 · 第三方源扩展 · 一键部署 Workers/Pages |
 | **国际化** | 内置 zh-CN / en 双语界面（vue-i18n，1000+ 词条）· 自动检测浏览器语言 · 选择持久化 |
 | **系统设置** | HTTP/SOCKS5 代理 · Resin 代理池（每账户 sticky IP）· 缓存清除 · 定时任务扩展 |
-| **安全特性** | API Token AES 加密 · 可选登录密码 · `/admin/` 路径隐藏 + nginx 伪装 · 审计日志 |
+| **安全特性** | API Token AES 加密 · `/admin/` 路径隐藏 + nginx 伪装 · 审计日志 |
 
 ---
 
@@ -64,16 +64,44 @@
 
 无需安装任何工具，全程在浏览器中完成。
 
-**推荐：使用 Secrets 版本（敏感信息不泄露到日志）**
+**推荐：使用 API Token 工作流（Cloudflare 官方推荐凭据）**
 
 1. **Fork 本仓库** → 点击右上角 Fork
-2. 进入 Fork 仓库 → **Settings** → **Environments** → **New environment**，创建环境（如 `production`），在环境内添加 4 个 secret：
-   - `CF_API_KEY`：Cloudflare Global API Key（高权限密钥，建议改用细粒度 API Token，见 [账户认证文档](docs/account-auth.md)）
+2. 进入 Fork 仓库 → **Settings** → **Environments** → **New environment**，创建环境（如 `production`），在环境内添加 3 个 secret：
+   - `CF_API_TOKEN`：Cloudflare API Token（所需账户级权限见下方）
+   - `ENCRYPTION_KEY`：加密密钥（请填写高强度随机字符串，至少 16 位）
+   - `API_SECRET`：管理界面访问密码（请填写高强度随机字符串，不要使用弱密码）
+3. 进入 **Actions** → 选择 **Deploy to Cloudflare Pages (API Token)** → **Run workflow**，输入环境名如 `production`
+4. 等待部署完成，访问 `https://cfmgr.pages.dev/admin/`
+
+**API Token 权限**（全部为 Account 级）
+
+| 权限 | 用途 |
+|---|---|
+| `Account.D1:Edit` | 创建/删除 D1 数据库，执行 schema 与迁移 |
+| `Account.Workers KV Storage:Edit` | 创建/删除 KV 命名空间 |
+| `Account.Cloudflare Pages:Edit` | 创建 Pages 项目、配置 secret、查询 subdomain |
+| `Account.Workers Scripts:Edit` | 上传 Pages Functions 产物 |
+| `Account.Account Settings:Read` | `wrangler whoami` 解析账户信息 |
+
+> 部署流程不需要任何 Zone 级权限。更省事的做法：直接选官方模板 **`Edit Cloudflare Workers`**，再补勾 `D1:Edit` 与 `Workers KV Storage:Edit`。
+> 完整说明（含 `full_wipe` 的注意事项）见 [部署文档](docs/deploy.md#21-api-token-权限详解)。
+
+> 为什么推荐 API Token？Cloudflare 官方文档中Global API Key 的页面标题已改为 *"Get Global API key (legacy)"*，并明确建议新集成改用 API Token。Global API Key 的权限等同账户所有者，一旦泄露将危及账户下全部资产。
+
+**备选：Global API Key + Secrets 版本（legacy）**
+
+1. 进入 Fork 仓库 → **Settings** → **Environments** → **New environment**，创建环境（如 `production`），在环境内添加 4 个 secret：
+   - `CF_GLOBAL_KEY`：Cloudflare Global API Key（legacy 凭据，权限等同账户所有者）
    - `CF_EMAIL`：Cloudflare 账号邮箱
    - `ENCRYPTION_KEY`：加密密钥（请填写高强度随机字符串，至少 16 位）
    - `API_SECRET`：管理界面访问密码（请填写高强度随机字符串，不要使用弱密码）
-3. 进入 **Actions** → 选择 **Deploy to Cloudflare Pages (Secrets)** → **Run workflow**，输入环境名如 `production`
-4. 等待部署完成，访问 `https://cfmgr.pages.dev/admin/`
+2. 进入 **Actions** → 选择 **Deploy to Cloudflare Pages (Secrets)** → **Run workflow**，输入环境名如 `production`
+3. 等待部署完成，访问 `https://cfmgr.pages.dev/admin/`
+
+> 获取 Global API Key：[Cloudflare Dashboard](https://dash.cloudflare.com/profile/api-tokens) → API Keys → Global API Key → View
+>
+> 创建 API Token：[Cloudflare Dashboard](https://dash.cloudflare.com/profile/api-tokens) → API Tokens → Create Token
 
 > ⚠️ 重要提醒：仅建议绑定本人独立业务 / 测试账号分开管理，请勿批量挂载账号用于自动分摊 AI 配额，该用法违反 Cloudflare 服务协议。
 
@@ -227,7 +255,7 @@ cf-manager/
 │   │   ├── pages/           # 伪装 nginx 页面
 │   │   ├── routes/          # API 路由（与 backend 对称）
 │   │   ├── services/        # 业务逻辑（fetch 调用 CF API）
-│   │   ├── db/              # D1 模型 + schema.sql / migrations.sql
+│   │   ├── db/              # D1 模型 + schema.sql / migrations/（版本化迁移）
 │   │   └── middleware/      # 认证、错误处理、响应包装
 │   ├── build.js             # 一键构建脚本
 │   └── wrangler.toml        # Wrangler 配置

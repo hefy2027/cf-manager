@@ -1,5 +1,221 @@
 # Changelog
 
+## [2.4.4] - 2026-10-27
+
+### 🐞 修复与优化
+
+- **账号 API Token 权限不足时前端被强制退出（closes #68）**：Cloudflare 对「Token 未授权该 Zone / 缺少 Zone Settings:Read 等」返回 401 / 403，此前被原样透传给浏览器，前端拦截器把任意 403 当作会话失效，清掉 `api_token` 并跳回登录页——表现就是「点开一个域名，报错并自动退出」。
+  - **双端统一映射上游错误**：新增 `services/cfError.ts`（backend 与 worker 内容一致），把上游 401 → `502 CF_AUTH_FAILED`、403 → `502 CF_PERMISSION_DENIED`、429 → `502 CF_RATE_LIMITED`、5xx / 网络错误 → `502 CF_UPSTREAM_ERROR`、其它 4xx → `400 CF_BAD_REQUEST`，并附 Cloudflare 原始错误摘要（如 `9109 Unauthorized to access requested resource`）。上游状态码不再出现在对外响应里，「账号凭证问题」与「本系统鉴权失败」彻底分开。
+  - backend 在 `errorHandler` 中同时识别 SDK（`cloudflare` v6）的 `APIError` 与自建 fetch 封装的 `CfHttpError`（`zoneService` 已改为抛后者）；worker 的 `CfApiError` 自带 `statusCode` / `code`，路由仍可用 `e.body` 判断 R2 未开通（`10042`）等场景。
+  - **鉴权契约纠正**：`API_SECRET` 错误此前返回 `403 FORBIDDEN`（与会话失效混淆），双端改为 `401 UNAUTHORIZED`；store 的「默认源 URL 不可修改」改用独立错误码 `DEFAULT_SOURCE_LOCKED`。前端拦截器只在 `401` 或明确的鉴权错误码（`UNAUTHORIZED` / `INVALID_API_KEY` / `TOKEN_EXPIRED` / 兼容旧后端的 `FORBIDDEN`）时登出，其余 403（`DEMO_PROTECTED`、`R2_NOT_ENABLED` 等）只提示不登出。
+  - **DNS 页体验**：记录列表与 Zone 设置加载失败时，除全局提示外还在面板内显示可关闭的告警条（含具体缺哪个权限），列表保持可用状态而非空白；`dnsStore` 新增 `recordsError` / `settingsError` 承载失败原因。
+  - 新增双端单测 `cfError.test.ts`（backend 12 项、worker 6 项）锁定映射表与「绝不透传 401 / 403」的约束。
+- 无数据库变更，无需迁移。
+
+## [2.4.3] - 2026-10-27
+
+### ✨ 新功能
+
+- **Worker 环境变量支持 JSON 类型（closes #65）**：变量类型由「明文 / 机密」扩展为「明文 / 机密 / JSON」。
+  - 写入侧生成 Cloudflare 原生 `json` binding（`{ type: 'json', name, json: <解析后的值> }`），运行时 `env.X` 直接是对象 / 数组 / 数字，**不是** JSON 字符串；读取侧从 `binding.json` 取值并以缩进格式化回显，便于直接编辑。
+  - Worker 设置抽屉与部署对话框的变量行均新增类型下拉：JSON 用多行输入框，带实时校验（为空或格式错误时红字提示并阻止保存）；变量列表类型列区分明文 / 机密 / JSON 三态，JSON 值压缩为单行显示；编辑时带出当前值而非留空。
+  - 重部署 diff 指纹改为「类型 + 规范化值」比较，JSON 值忽略缩进 / 空白差异，仅格式不同的编辑不再触发无意义的重部署；类型变化（明文 ↔ JSON）会被正确识别。
+  - Pages 的 `env_vars` 只有 `plain_text / secret_text`（Cloudflare API 未定义 json 类型），因此 Pages 项目不提供 JSON 选项，切到 Pages 时已有 JSON 行自动降级为明文（序列化后的 JSON 文本，Functions 侧需自行 `JSON.parse`）。
+  - backend 与 worker 双端对称实现（`bindings.ts` / `workerConfig.ts`），并补齐中英文文案（`workers.envVars.jsonLabel / jsonPlaceholder / jsonRequired / jsonInvalid`）。
+- 无数据库变更，无需迁移。
+
+### 🐞 修复与优化
+
+- **DNS 管理页无法向下滚动（closes #66）**：左侧域名列表的滚动链断裂——`n-spin` 的 `.n-spin-container / .n-spin-content` 未参与 flex 高度链，列表内容溢出后被卡片 `overflow: hidden` 裁掉且没有滚动容器承接；同时网格行用 `1fr`（最小值为 `auto`）会被内容撑高，导致卡片内高度与内容高度错位。
+  - 列表外包一层 `.dns-list-scroll` 作为显式滚动容器（`flex: 1 1 0%` + `min-height: 0` + `overflow-y: auto`），并让 n-spin 的两层包裹元素参与 flex 链；卡片内容区改为 `overflow: hidden`，滚动只由内层负责，避免双层高度链互相打架。
+  - 网格行高改为 `minmax(0, 1fr)` 并对容器裁切，行高严格受视口约束，不再被展开的账号分组撑出屏幕。
+  - 窄屏（≤ 640px，与 `n-grid` 的 `m` 断点对齐）两列改为上下堆叠时不再固定整页高度：左侧列表随内容展开、由 `.page-view` 统一滚动，右侧详情保留 `70vh` 定高以维持表格与设置表单的内部滚动。
+
+## [2.4.2] - 2026-10-14
+
+### 🔧 CI
+
+- **部署工作流支持 Cloudflare API Token（closes #40）**：新增 `deploy-cf-token.yml`（Environment Secrets 方式）与 `actions/deploy-cf/cf-auth.sh`，composite action 的5 处 REST 调用改为按凭据自动择一（`CLOUDFLARE_API_TOKEN` → Bearer，否则回退 legacy `X-Auth-*`）。seed 按 `accounts.auth_type` 的 CHECK 约束分别写入 `api_token` 或 `api_key + email`；`demo_mode` 在 token 场景改按 `accounts.account_id` 匹配（原依赖邮箱，token 无邮箱）。未配置 Token 时行为与改动前完全一致。
+- **`deploy-cf.yml` 支持凭据二选一**：`cf_api_token`（推荐）或 `cf_global_key` + `cf_email`（legacy），都未填写时在第 2 步 `exit 1`，避免后续步骤带着空凭据发出必然 401 的请求。
+- **部署链路三个隐患修复**：输入不再直接插值进 shell 控制流（改用 `$VAR` 引用，消除注入面）；仅在非空时导出认证变量，避免 wrangler 读到空值；D1 ID 解析失败时提前中止，不再把 `database_id = ""` 静默写入 `wrangler.toml`。
+- **文档补充 API Token 部署方式与权限清单**：`README.md` / `README.zh-CN.md` / `docs/deploy.md` 改以 API Token 为推荐路径，新增 5 个 Account 级权限的用途对照表、官方模板 `Edit Cloudflare Workers` 建议，以及 `full_wipe` 种子账户的 DNS 权限限制说明。
+- 无数据库变更，无需迁移。
+
+## [2.4.1] - 2026-09-29
+
+### 🐞 修复与优化
+
+- **表格底色体系统一为「实色面板」（AutoFitTable）**：
+  - 数据表格不再跟随页面底色：容器 / 单元格 / 固定列 / 表头 / 分页栏压在同一块实色上（暗色 `#26292f`、浅色 `#f8fafc`，由 `--glass-surface-opaque` 控制）。横向滚动时滚过的内容被完全盖住，左右固定列与中间列零色差。
+  - 清除 Naive 自带的半透明底色来源：`<table>`（`tdColor` 直接取自 `cardColor`，暗色下是白色 8% 的白罩）、`<thead>`（默认 `thColor` 白色 14%）、表头滚动容器——这些白罩会把所有非固定列提亮，而固定列是实色盖在上面，正是「固定列颜色永远和中间差一截」的根因。
+  - 固定列去掉 `backdrop-filter` 背景采样（此前 `saturate(170%)` 会把背后的彩色光带放大成一条醒目亮带）；行 hover 整行（含固定列）统一不透明底色，hover 到固定列时不再透出滚过的文字重影；分页栏 / 固底栏与表格同面，消除底部色差接缝。
+- **raw 模式 Popover 四角缺角修复**：全局玻璃样式排除 `n-popover--raw`，方角 wrapper 不再往自绘圆角面板（如主题设置弹层）外露 1px 白边和模糊层，四角不再出现「缺口」。
+- **可读性跟随主题**：账号页 `—` 占位符、AI 配额百分比由写死灰色改为主题文字色；Account ID 改等宽字体（截断的十六进制 ID 更易辨认）；紧凑账户卡片用量数值由 disabled 色改为次级文字色并启用等宽数字；AI 对话「思考中」提示、Workers 卡片计数、卡片无数据提示等 disabled 色文案统一改为 tertiary。
+- **磨砂玻璃系统**：模糊浓度档位区分浅色 / 暗色两套参数，并同步驱动面板「磨砂雾度」；背景新增大尺度斜向光带结构层，保证档位切换肉眼可辨；语义色对比度校验的暗色参照背景更新为玻璃面板合成色。
+- **存储管理页布局**：修复 `n-spin` 容器高度链断裂与 `n-empty` 自带外边距在滚动容器内产生的虚假滚动条，空状态改用 auto margin 居中。
+
+## [2.4.0] - 2026-09-29
+
+### ✨ 新功能
+
+- **前端主题系统（磨砂玻璃 + 可配置主题色）**：新增 `utils/theme.ts` 与 `components/ThemeSettingsPopover.vue`，支持外观模式（跟随系统 / 浅色 / 深色）、6 套系统主题色（Cloudflare 橙 / 极客绿 / 科技蓝 / 赛博紫 / 未来青 / 珊瑚粉）、磨砂玻璃开关与四档模糊浓度，配置持久化到 localStorage 并即时生效。
+  - **Naive UI 主题联动**：`App.vue` 通过 `n-config-provider` 注入 `themeOverrides`；`utils/discreteApi.ts` 让 `message / notification / dialog` 等 discrete API 同步主题与主题色。
+  - **环境光晕背景层**：新增固定层 `.ambient-glow-layer` 与模糊光球，为磨砂卡片提供真实折射底色；侧边栏、登录页、页头等同步玻璃化改造。
+  - **整套语义色跟随主题色**：`info / success / warning / error` 由主题色相 + 明度阶梯派生，并用 WCAG 对比度逐档兜底校准；`error` 保留红色锚点，保证「删除 / 出错」仍有危险提示。
+  - **i18n**：补齐 `theme.*` 中英文文案及若干操作提示（如 DNS 保存提示、存储页选库提示）。
+- **新增 `AutoFitTable` 通用表格组件**：自适应容器高度（`flex-height` + 表头吸附）、玻璃容器外观、`scroll-x` 自动兜底（`max(传入值, 列宽合计)`），并统一各页面表格的滚动与固定列行为。
+
+### 🐞 修复与优化
+
+- **表格横向滚动与固定列**：横向滚动宽度按「列宽合计」兜底，修复 Workers 等表格最右列（如「删除」按钮）永远滚不到的问题；固定列改为不透明底色，消除滚动时下层内容透出造成的文字重叠；表格容器与分页栏改用近实心底色。
+- **页面高度适配**：存储管理页修复表格把网格行撑高导致整页超出视口被裁切；移动端仪表盘日志表格增加限高与内部滚动并调整列宽，避免整页被撑到近万像素。
+- **配色与描边一致性**：修复主题面板色块、表格行线、分页栏分隔线「边框消失」；账号页「批量测试全部账户」改为跟随主题色；清理各页面残留的旧版硬编码色值。
+
+## [2.3.0] - 2026-09-23
+
+### ✨ 新功能
+
+- **多账户 Workers 计划（worker_plan）标记与付费 AI 模型智能路由（双端对称）**：
+  - **数据库**：`accounts` 表新增 `worker_plan TEXT DEFAULT 'free'` 列，backend（SQLite 迁移 `0009_accounts_worker_plan`）与 worker（D1 迁移 `0010_accounts_worker_plan.sql` + `schema.sql`）严格对齐并经 `schema-check` 验证。
+  - **计划探测与子域名分配**：`accountProbe` 支持探测账户的 Cloudflare Workers 计划类型；两端新增 `workerSubdomain.ts` 支持按需查询与预先分配 workers 子域名及计划类型。
+  - **智能路由**：AI 推理与 OpenAI 兼容路由对付费定价模型（`isPaidPricing`）自动仅路由至 `worker_plan` 为 `paid` 或 `enterprise` 的账户，避免免费账户因 Workers 配额限制请求失败。
+  - **前端与 i18n**：账户新增/编辑弹窗支持配置计划类型（free / paid / enterprise）并提供友好提示，双端国际化语言包同步补全。
+
+### 🐞 修复与优化
+
+- **Worker 定时任务（Cron Triggers）鲁棒性与异常处理修复（双端对称）**：
+  - **空数组清空触发器**：修复部署服务 `deploy/triggers.ts` 中 `crons && crons.length > 0` 导致无法清空已有定时任务的缺陷，调整为 `crons !== undefined`，传递 `[]` 显式清理旧触发器，`undefined` 保持现状。
+  - **Worker 端部署错误识别**：修复 Worker 端仅判断 `resp.ok` 导致 Cloudflare API 返回 200 但包含 `{ success: false, errors: [...] }` 时误报成功的问题。
+  - **接口防崩与校验**：双端 `PUT /:accountId/workers/:name/schedules` 引入 `normalizeCronExpressions`，对非法格式拦截并返回 400 校验错误；增加空请求体兜底，消除 `Cannot destructure` / `SyntaxError` 导致的 500 崩溃。
+  - **前端交互与校验**：`WorkerSettingsDrawer.vue` 实时校验 5 段式 Cron 表达式并给出明确红字提示；修复 `saveSchedules()` 缺少 `catch` 块导致保存失败时静默无响应的问题，保存前自动清洗与去重；纠正 weekly 预设为标准 `0 0 * * SUN`。
+- **前端存储管理（StorageView）账户切换缓存隔离**：
+  - 新增 `resetStorageCaches()`，在切换账户时彻底清空 KV、D1、R2 的选中项与游标缓存，防止跨账户数据残留导致旧资源 ID 错误请求 404。
+  - 修复 R2 可用性探测与 tab 激活时的重复网络请求问题。
+- **前端 AI 各子模块账户下拉选项去重**：
+  - 在 `AiChatView`、`AiImageView`、`AiAudioView`、`AiTranslateView` 中对账户下拉框选项按 `value` 严格去重，避免重复 key 引发的 Naive UI 警告。
+- **凭证加解密（Encryption）兼容性与单元测试覆盖**：
+  - 完善 backend 与 worker 端对 Hex 格式密钥与常规格式密钥的解析兼容，补齐加解密和计划判定的单元测试。
+
+## [2.2.0] - 2026-09-11
+
+### ✨ 新功能
+
+- **账户管理新增「导出 CSV」，与既有「导入 CSV」打通跨实例迁移闭环（双端对称）**：backend（Express）与 worker（Hono）的 accounts 路由新增 `GET /api/accounts/export-csv`。列集刻意保持最小且与导入端严格对齐——常驻 `name,email,globalKey`（`globalKey` 即 Cloudflare **Global API Key**，落库到 `accounts.api_key`，刻意不叫 `apiKey` 以与 `apiToken` 区分）；仅当导出范围内存在 **token 认证账户**时追加 `apiToken` 列（该类型无邮箱，无法用 `email+globalKey` 表达，不追加就会静默丢账户）。导出范围三选一：`ids=1,2,3`（仅指定账户）、`filter=all|active|unverified` + `search=xxx`（按列表当前筛选条件）、默认全量；`includeCredentials=0` 只导出名称与邮箱，默认 `1` 导出 `globalKey` / `apiToken` 明文。响应前置 BOM（Excel 正确识别 UTF-8）+ `Content-Disposition: attachment`，文件名 `cf-manager-accounts-<时间戳>.csv`。两端新增 `toCsvCell` 转义（逗号/换行/双引号）与分页取全量的 `collectAccountsForExport`（`listAccountsPaged` 单页上限 500）。
+  - **响应包装兼容**：worker 侧 `responseWrapper` 按 `content-type` 跳过非 JSON 响应；backend 侧改用 `res.send` 绕开只劫持 `res.json` 的包装逻辑，两端返回体均保持纯 CSV。
+- **`POST /import-csv` 升级为按列名解析，可直接回灌导出文件（双端对称）**：此前只识别 `email` / `apiKey` / `password` 三列且认证类型写死为 `global_key`，导致 token 类型账户（无邮箱）整行报错跳过。现**只识别 `email` / `globalKey` / `apiToken` / `name` 四个列名**（大小写不敏感，其余列一律忽略）：
+  - `globalKey` → global_key 账户凭证，需与 `email` 同时提供
+  - `apiToken` → 识别为 token 认证（backend 用 `Cloudflare({ apiToken })`、worker 用 `Authorization: Bearer` 校验），**token 行允许没有 email**
+  - `name` → 原样还原账户名；缺列时仍回退 `nameFromEmail()`，token 行无邮箱时用 `未命名账户-N` 占位
+  - **去重键按认证类型区分**：global_key 按邮箱；token 因密文含随机 IV 无法比对密文，改为**解密后比对明文**（`tokenAccountExists`），同批次内也按 `apiToken` 去重
+  - **表头校验**：必须包含 `globalKey` 或 `apiToken` 列，且必须包含 `email` 或 `apiToken` 列
+- **前端：账户列表页新增导出弹窗**：`AccountsView` 顶部新增「导出 CSV」按钮，弹窗内选择导出范围（全部 / 当前筛选结果 / 已选中，各带数量提示）与是否包含明文凭证；勾选凭证时展示明文泄露警示并提示该文件可在其他实例完整还原，未勾选时提示该文件无法直接用于重新导入。新增 `accountsApi.exportCsv`（`responseType: blob` + `_silent`，失败时解析 JSON Blob 取出后端真实错误信息）与 `accountStore.exportCsv`；导入弹窗说明文案同步更新；补齐 `accounts.*` 中英文文案。
+
+### 🔒 安全与合规
+
+- **演示（Demo）部署整体禁用导出**：新增实例级判定 `isDemoMode()` / `isDemoMode(demoIds)`（约定：配置了 `DEMO_ACCOUNT_IDS` 即为演示部署），`GET /export-csv` 命中即返回 403 `DEMO_PROTECTED`（「演示模式下不支持导出账户」）——导出会把账户清单与凭证整体带出，与演示实例对外只读的定位冲突。前端 `AccountsView` 从 `/api/settings` 的 `demo_account_ids` 识别演示模式，「导出 CSV」按钮置灰并附 tooltip 说明，`openExportModal` 另加一道兜底拦截。
+- **导出凭证的暴露面收敛**：演示账户（`DEMO_ACCOUNT_IDS`）凭证始终置空（保留为纵深防御，防止后续放开导出时误泄露）；单个账户解密失败仅该行凭证留空、不阻断整体导出；批量导出只写一条汇总审计（`export_accounts_csv`，含范围与是否含凭证），避免逐账户审计记录淹没日志界面。
+
+### ⚠️ 破坏性变更（双端）
+
+- **CSV 导入列名严格化，旧的 `apiKey` 表头不再兼容**：`globalKey` 列不保留历史 `apiKey` / `api_key` 别名，`apiToken` 同样不认 `api_token`——每个字段只对应一个列名。用旧格式（`email,password,apiKey`）导入会在表头校验处直接返回 400「CSV 必须包含 globalKey 或 apiToken 列」，不会静默错判；请将表头改为 `name,email,globalKey`（token 账户行用 `apiToken`）。
+- **彻底移除 `accounts.password` 字段**：该字段（登录密码）是早期批量导入「邮箱 + 密码 + API Key」三件套账号时顺带落库的字段，**界面从未提供填写/编辑入口**（`updateAccount` 的白名单也不含它），唯一写入途径是 CSV 导入的 `password` 列；实际部署中大量库该列全为空。经确认无用后连同数据库列一并移除。
+  - **数据库**：
+    - backend：基础建表去掉该列；`src/db.ts` 的 `MIGRATIONS` 新增 `0008_accounts_drop_password`，并为迁移记录引入 `kind: 'add' | 'drop'` 语义（`drop` 仅当列确实存在时才执行 `ALTER TABLE ... DROP COLUMN`，新库自动跳过），同时移除历史 `0002_accounts_password` 加列条目。
+    - worker：`src/db/schema.sql` 去掉该列；新增 `migrations/0009_accounts_drop_password.sql`；**删除**历史 `0002_accounts_password.sql`（其 `ADD COLUMN password` 会触发 CI `schema-check` 的「迁移增加的列必须在 schema.sql 中」规则；已部署库已在 `_migrations` 记录该版本，删文件无影响）。
+  - **迁移器**：`worker/scripts/migrate.mjs` 对 `DROP COLUMN` 语句单独放宽——仅当语句本身是删列且报错为 `no such column` 时视为幂等成功，避免全新库（schema.sql 已无该列）执行删列迁移时中断部署；其余语句的错误处理不变，不会误吞真实的列名错误。
+  - **代码/接口**：`Account` / `AccountInput` 与 worker `createAccount` 的 `password` 字段与参数移除；`GET /:id/credentials` 不再解密与返回 `password`；CSV 导入不再解析 `password` 列（旧 CSV 含该列会被安全忽略）；前端「查看 API 凭证」弹窗移除「登录密码」行及 `accounts.loginPassword` 文案；README 双语版功能表中的「可选登录密码」条目同步删除。
+  - **升级影响（不可逆）**：本版本起，此前由 CSV 导入写入的登录密码将随列一并丢弃、无法恢复。如仍需留档，请在升级前自行备份（直接读取 `accounts.password` 并用 `ENCRYPTION_KEY` 解密）。
+
+## [2.1.0] - 2026-09-04
+
+### ✨ 新功能
+
+- **新增 OpenAI 兼容文本嵌入端点 `POST /v1/embeddings`（双端对称）**：backend（Express）与 worker（Hono）的 `openai` 路由新增 `/embeddings`，调用 Cloudflare Workers AI Text Embeddings 模型（`bge-base/small/large-en-v1.5`、`bge-m3`、`qwen3-embedding-0.6b`、`plamo-embedding-1b`、`embeddinggemma-300m` 等）。请求体兼容 OpenAI 格式（`{ model, input, encoding_format }`，`input` 支持 string 或 string[]），经 `/ai/run/{model}` 转发 `{ text: [...] }` 并将响应转换为 OpenAI 的 `object:list + data[].embedding + usage`；支持 `encoding_format: "base64"`（Float32 little-endian）、`X-Account-ID` 指定账户与账户轮换/配额记账/审计日志。新增 `estimateEmbeddingsNeurons` 神经元估算（按 token 计费，沿用 `model-pricing.json` 已有 embedding 模型费率）。
+- **新增 OpenAI 兼容语音转文本端点 `POST /audio/transcriptions`（双端对称）**：让 `whisper` / `whisper-large-v3-turbo` / `whisper-tiny-en` / `deepgram/nova-3` / `deepgram/flux` 等语音识别模型支持 OpenAI 兼容格式调用。请求体统一为 JSON `{ model, audio: <base64>, language?, prompt?, response_format? }`，出参支持 JSON 或 `response_format: "text"` 纯文本；复用账户轮换（`selectBestAccount`）、`X-Account-ID` 指定路由、配额记账（`estimateAsrNeurons` 音频时长折算）、审计日志与 429 故障自动轮换；针对静音/无文本输入做稳健兼容，不再误报 502。
+- **新增 `flux-2-klein` / `flux-2-dev` / `flux-2-klein-4b` 图生图编辑支持（双端对称）**：`/images/generations` 对 Flux 2 族模型适配官方 multipart 协议，透传 `guidance`/`seed`；前端 `AiImageView` 图生图模式按能力启用；客户端 canvas 自动缩放与 JPEG 压缩兜底（≤1024px，≤900KB），防止超出 Cloudflare multipart 1MB 上限。协议要点（经 A/B 矩阵直连 CF 逐项实测确定）：参考图字段必须为 `input_image_0` 且以二进制文件附件提交；请求头不得携带 `Accept: application/json`（否则 CF 返回 500 / code 3043）；backend 用 `Buffer.concat` 组装二进制块、worker 用原生 `FormData` + `Blob`；multipart part 的 `Content-Type` 与扩展名按参考图真实格式声明（内置 magic bytes 检测 JPEG/PNG/WebP/GIF），PNG 谎报 `image/jpeg` 同样触发 3043。
+  - **非 Flux 2 模型图生图显式拒绝**：经 10 个图像模型 × 多种字段格式全量实测，CF REST 通道下仅 Flux 2 族真正支持图生图——`flux-1-schnell` / `leonardo/lucid-origin` / `leonardo/phoenix-1.0` 的 schema 无 `image` 字段；`stable-diffusion-xl-base-1.0` / `bytedance/stable-diffusion-xl-lightning` 的 runtime 返回 `input tensor 'image' is not present`；`dreamshaper-8-lcm` 返回 `unexpected shape for input 'image'`；`runwayml/stable-diffusion-v1-5-inpainting` 字段层通过但 CF triton 上游推理失败。故对非 Flux 2 模型收到参考图时直接返回 400 `img2img_unsupported`，避免发到 CF 后拿到模糊上游错误；前端 `AiImageView` 图生图模式本就以白名单仅对 Flux 2 启用，此为后端兜底。
+  - **上游错误透传**：多账户轮换时收集每个账户的失败详情到 `details` 数组一并透传，仅当全部账户均为 4006 配额耗尽时才返回 `ALL_ACCOUNTS_EXHAUSTED`，否则透传具体上游状态码与原因，便于定位真实故障。
+
+### 🔒 安全与凭证兼容
+
+- **跨部署加密线格式统一与平滑兼容（P0-3）**：统一 Express（backend）与 Workers（worker）加密线格式为标准 `ivHex:encHex`（12-byte IV + GCM tag 内联于密文末尾），实现跨端凭证无缝解密；双端内置对历史 3 段格式（`iv:tag:enc`）的向下兼容解析，存量 API Token 无需迁移直接可用。
+- **SSRF 深度防护与私网请求拦截（SSRF Guard）**：浏览器渲染接口（browserRender）增加双端对称的 SSRF 校验与重定向过滤，严格阻断 RFC1918 私网网段、链路本地地址、云元数据 IP（如 `169.254.169.254`）及内网回环，防止管理服务被利用作为内部探测跳板。
+- **演示模式写操作全量保护**：扩展 `demoDestructiveGuard` / `demo.ts` 守卫，不仅拦截删除操作，同时严格拦截 PUT / POST / PATCH 等任何对演示账户的修改、记录添加与部署指令，彻底杜绝演示账户被篡改。
+
+### 💰 模型定价更新（按官方费率校准）
+
+- **按 Cloudflare Workers AI 官方定价页（2026-08-28）校准新增图/音模型费率**（数值约定：USD×1e6，即 `perImage`=每张图、`perAudioMinute`=每音频分钟、`input/output`=每百万 token）：
+  - 文生图：`flux-2-dev` perImage≈49600、`flux-2-klein-4b` 1384、`flux-2-klein-9b` 15000、`leonardo/lucid-origin` 30624、`leonardo/phoenix-1.0` 25520（官方系 tile×step 计费，按 1024²=4 tile、默认 20 步 折算为固定 `perImage`，实际随尺寸/步数浮动）。
+  - 图像分类：`microsoft/resnet-50` perImage=2.51（官方 $2.51/1M 张，精确）。
+  - 音频：`myshell-ai/melotts`(TTS) perAudioMinute=200；ASR 类 `deepgram/flux` 7700、`deepgram/nova-3` 5200、`openai/whisper` 500、`openai/whisper-large-v3-turbo` 500、`openai/whisper-tiny-en` 500（按每音频分钟计费，直接取官方单价×1e6）。
+  - **修正分类**：`deepgram/flux` 官方目录为 ASR（语音识别），此前误归为 TTS，已改为 `perAudioMinute`。
+  - 兜底保留（官方定价页未收录）：`lykon/dreamshaper-8-lcm`、`runwayml/stable-diffusion-v1-5-inpainting` 维持 perImage=1338。
+- **定价逻辑增强（双端对称）**：`pricing.ts` 的 `estimateTtsNeurons` 新增 `perAudioMinute` 优先分支——音频分钟计费模型按 ~900 字符/分钟 由文本长度折算分钟数估算，避免沿用字符费率导致的偏差；无 `perAudioMinute` 的模型回退 `perKChar`。折算假设与来源记录在 `shared/model-pricing.json` 的 `_pricingAssumptions` 字段。
+- **修正图/音模型计费单位错误（单位换算 bug）**：经与官方定价页及既有文本模型核对，确认 `model-pricing.json` 全部数值的真实单位为 **Neurons**（基准 $0.011 / 1,000 Neurons，即 1 Neuron = $0.000011），而非此前误写的「USD×1e6」。既有文本/嵌入/重排/翻译模型数值已与官方一致（如 `llama-3.2-1b` $0.027/1M→2.457 = ×90.909 = 每 1k tokens 的 Neurons）。但本轮新增的图/音模型初版误用 USD×1e6，整体偏大 ~11×，已按正确单位重算并修正：`flux-2-dev` 49600→4508、`flux-2-klein-4b` 1384→126、`flux-2-klein-9b` 15000→1364、`leonardo/lucid-origin` 30624→2784、`leonardo/phoenix-1.0` 25520→2320、`microsoft/resnet-50` 2.51→0.228（按 $2.51/1M 张图，单张极廉价）；音频 `deepgram/flux` 7700→700、`deepgram/nova-3` 5200→473、`myshell-ai/melotts` 200→18、`openai/whisper` 与 `whisper-large-v3-turbo` 500→45、`whisper-tiny-en` 维持近似 45；同时把此前兜底为 30 的 `deepgram/aura-1`/`aura-2-en`/`aura-2-es` 按官方 $/1k 字符 修正为 1364/2727/2727。换算规则统一写入 `_pricingAssumptions`：`input/output`=每 1k tokens 的 Neurons（×90.909），`perImage`=每张图 Neurons（×90909.09），`perKChar`=每 1k 字符 Neurons（×90.909），`perAudioMinute`=每音频分钟 Neurons（×90909.09）。
+- **补充 GLM 模型官方定价**：`@cf/zai-org/glm-5.3` 与 `@cf/zai-org/glm-5.3-flash` 此前官方定价页未收录、沿用兜底 `30/60`，现已补录官方费率（重新核对 2026-08-28 定价页，二者已上线）：`glm-5.3` = 127.273 / 23.636(缓存) / 400.000（=$1.400/$0.260/$4.400 每 1M tokens），`glm-5.3-flash` = 13.636 / 2.727(缓存) / 45.455（=$0.150/$0.030/$0.500 每 1M tokens）。
+- **补录其余已上架官方价的占位模型**：重新全量核对 `model-pricing.json` 中仍为兜底 `30/60` 的条目，确认下列模型官方定价页（2026-08-28）已收录并补录：`deepseek-v4-flash-0731` = 40.000 / 1.273(缓存) / 120.000（=$0.440/$0.014/$1.320 每 1M tokens）、`deepseek-v4-pro-0813` = 120.000 / 4.000(缓存) / 360.000（=$1.320/$0.044/$3.960）、`qwen3.8-27b` = 40.909 / 290.909（=$0.450/$3.200，无缓存）、`moondream3.1-9B-A2B` = 27.273 / 90.909（=$0.300/$1.000 每 1M tokens，属 Other 表 token 计费）、`pipecat-ai/smart-turn-v2` = `{perAudioMinute: 30.723}`（=$0.00033795 每音频分钟，Audio 表）。剩余占位 `30/60`：`gemma-2b-it-lora`、`gemma-7b-it-lora`、`llava-1.5-7b-hf`、`llama-2-7b-chat-hf-lora`、`mistral-7b-instruct-v0.2-lora` 及 `default` —— 已核对官方模型目录页（2026-08-12），这 5 个 lora/旧版变体**仍在在售目录中**（均带 Beta 标签），故予以保留而非清理；但其不在任何定价表内（Beta 模型通常免费或暂未公布费率），无权威费率可填，维持兜底 `30/60`（如需可按相近在售模型近似，待确认）。
+
+### 🐛 Bug 修复
+
+- **修正文生图模型 img2img 入参字段错误（双端对称）**：核对 Cloudflare 官方 input schema 后修正 `openai.ts` 的 `/images/generations` 路由（backend + worker）：(1) `lykon/dreamshaper-8-lcm` 原落入通用透传分支、把图生图输入以裸 base64 发到 `image`（整数数组字段），类型错误；现归入 SD 族分支改用 `image_b64`（官方 schema 字段名）；(2) SD 族 img2img 原发送 `mask_image`（白遮罩 PNG 字符串），但官方字段为 `mask`（8-bit 整数数组）且纯 img2img 无需遮罩，已删除该错误字段与不再使用的 `WHITE_MASK_PNG` 常量。文生图/图生图请求参数现已与官方 schema 对齐。
+- **修正付费模型（require_workers_paid）误判为免费（双端对称）**：`/api/v1/models` 返回的模型元数据中，`require_workers_paid` 标记值在 Cloudflare `/ai/models/search` 实际为**字符串 `"true"`**（而非此前代码假设的布尔 `true`），导致 `modelRequiresWorkersPaid` 恒返回 false、前端所有付费模型（如 `@cf/zai-org/glm-5.3-flash`、`@cf/zai-org/glm-5.3`、`@cf/moonshotai/kimi-k2.6`/`kimi-k2.7-code`）都不显示「付费」徽标。现已兼容 `"true"`/`1`/`"1"`/`true` 取值。清掉排障用的临时日志 dump。
+- **前端付费徽标渲染稳健化（AiChatView / AiImageView / AiAudioView）**：`n-select` 的 `render-label` 槽不再依赖 Naive UI 透传 option 的自定义字段（`option.requirePaid`），改为从 `modelOptions` 派生 `paidModelValues` 集合、以 `option.value` 查表渲染「付费」徽标，避免个别版本/缓存下自定义字段透传失败导致徽标不显示。
+### 🎤 新增 ASR 语音转文本路由（双端对称）
+
+- **新增 OpenAI 兼容 `POST /audio/transcriptions` 路由（backend + worker）**：让 `whisper` / `whisper-large-v3-turbo` / `whisper-tiny-en` / `deepgram/nova-3` / `deepgram/flux` 等语音识别模型真正可用（此前仅有 TTS 路由、ASR 无调用入口）。请求体统一为 JSON `{ model, audio: <base64>, language?, prompt?, response_format? }`（OpenAI 原版用 multipart `file`，此处与项目其余路由保持一致走 JSON base64）；转发 `POST /ai/run/{model}`（CF 请求体 `{ audio, language?, prompt? }`），出参 `{ text, neurons, task, language }`，`response_format: "text"` 时返回纯文本。复用账户选择（`selectBestAccount` + `X-Account-ID` 指定）、配额记账（`estimateAsrNeurons` 按音频字节数近似时长 × `perAudioMinute` 计费）、审计日志（`ai_asr_transcription`）、神经元耗尽轮换与 429 兜底，与 TTS/翻译路由完全对称。
+
+### 🔧 CI / 质量门禁
+
+- **CI 新增类型检查、单元测试与 Lint 门禁（P1-7）**：`ci.yml` 三个 job 在构建后依次执行 `npm run typecheck` → `npm run lint` → `npm run test`。Worker 端首次获得真正的 TypeScript 类型检查——此前 `build` 走 esbuild 直接剥离类型，类型错误无法被 CI 捕获（Docker↔Worker 迁移类缺陷易静默合入）。backend 与 worker 新增 vitest 单测，覆盖 P0-3 加密统一线格式（明文轮转、旧三段 `iv:tag:enc` 兼容解密、两端互解），锁定跨部署凭证迁移契约。frontend 新增 `typecheck` 脚本（复用 vue-tsc）。Lint 门禁：三端各加 `eslint.config.mjs`（扁平配置），根 `eslint.shared.mjs` 共享规则；规则为 curated error-only——风格类（引号/分号/缩进）全部关闭、仅保留真实 bug 级规则（`no-unused-vars`/`prefer-const`/`no-var`/`no-duplicate-case`/`no-fallthrough`/`eqeqeq`/`no-unreachable` 等）作为 error，`no-explicit-any` 仅 warning 不阻断；清掉存量未用变量/应改 const 的 error（backend 19 + worker 17 + frontend 4 = 40 处），CI 现对 lint/typecheck/test 三者全部门禁。
+- **新增 `vitest` 测试依赖**：backend / worker 的 `package.json` 加入 `vitest` 与 `typecheck` / `test` 脚本；因 CI 使用 `npm ci`，需在 backend / worker 目录执行 `npm install` 刷新对应 `package-lock.json` 后再提交，否则 CI 安装阶段会失败。
+- **路径规范化中间件（P1-4）**：backend 与 worker 新增对称的中间件 `canonicalizeMiddleware`，在认证与路由匹配之前改写请求路径——折叠连续斜杠（`/api//ai`→`/api/ai`）、去除尾部斜杠（根路径 `/` 保留）、对 `/api` 与 `/v1` 前缀小写化（`/API/AI`→`/api/ai`）。消除 Docker(Express) 与 Worker(Hono) 两端对变形路径的路由匹配结果不一致，避免路径绕过或 404/500 差异；非 API 路径（如 `/admin` 静态资源）保持大小写原样，避免破坏资源文件名。两端新增 `normalizePath` 边界单测。
+- **双端数据库结构对齐（P1-15）**：逐表核对 backend `db.ts` 与 worker `schema.sql`+`migrations.sql`，5 张共享表的列集合/类型/默认值/索引一致；把 `enabled_features`/`password`/`available_features`/`proxy_url`/`proxy_enabled` 补进 backend `accounts` 基础 CREATE，使规范建表与 worker `schema.sql` 逐字对齐（ALTER 兜底块保留以兼容旧库）。`scheduled_tasks`/`task_executions` 为 backend 独有（worker 走 Cron Triggers），属设计性差异。
+- **数据库迁移机制版本化（P1-17 / P1-18 / P1-19）**：废弃「backend 陈旧 base CREATE + ALTER 块」「worker `migrations.sql` 逐行跑」的手工三处同步，改为版本化迁移 + `_migrations` 记录表（每条只执行一次、失败即中断）。
+  - **Worker（D1）**：历史演进拆为 `worker/src/db/migrations/NNNN_*.sql`（一条逻辑迁移一个文件），由新增 `worker/scripts/migrate.mjs` 在部署时按版本号有序应用并记录到 D1 的 `_migrations` 表；对现网已含全部列的库，命中「列/表已存在」按幂等跳过并照常记录（兼容旧库），其余错误暴露并中止部署。`schema.sql` 保持为「当前完整 schema」的单一真相源，全新库已由它含全部列，迁移仅补齐旧库——消除 P1-19 的冗余废语句。worker `package.json` 新增 `db:migrate` 脚本。
+  - **Backend（SQLite）**：`db.ts` 内嵌 `MIGRATIONS` 数组（历史演进用 `ADD COLUMN IF NOT EXISTS` 幂等），`initDb` 改为先建表再 `applyMigrations(db)`，迁移写入本地 `_migrations` 表；旧的 PRAGMA 探测 + ALTER 块删除。
+  - **CI 门禁（P1-17 核心）**：新增 `scripts/check-db-schema.mjs` 并在 `ci.yml` 加 `schema-check` job，解析 backend `db.ts` 与 worker `schema.sql` 的**共享表**列集合做比对（两端不一致则 PR 检查变红），并校验 worker 迁移不引入 `schema.sql` 之外的列，从机制上杜绝双端 schema 漂移。
+
+### 🧩 代码结构与性能治理（P2）
+
+- **`workerService.ts` 巨型文件拆分（职责收敛）**：将 backend `workerService.ts` 中约 400 行与 Worker 脚本本身无关的逻辑拆为两个专职服务——`pagesService.ts`（Pages 项目管理：列表/详情/域名/部署记录/绑定/删除等，+221 行）与 `workerConfig.ts`（Worker/Pages 配置读取与差异应用：`getWorkerConfig` / `getPagesConfig` / `applyWorkerConfigDiff`，供重部署预填使用，+178 行）。原文件瘦身约 400 行，路由层按职责分别 import，消除单体服务文件的维护负担。拆分时同步在 `routes/workers.ts` 补齐 `mapConcurrent`（并发映射 helper，本次一并抽取到 `utils/concurrent.ts`）的导入。
+- **抽取并发控制 helper `utils/concurrent.ts`（双端对称，新增文件）**：把账户级并发映射 `mapConcurrent(items, concurrency, fn)` 从服务层抽到 `backend/src/utils/concurrent.ts` 与 `worker/src/utils/concurrent.ts`（各 29 行），供 `quotaTracker` / `workers.ts` / `ai.ts` 等复用，避免各服务重复实现并发逻辑。
+- **配额同步并发限流与防重入（双端对称）**：`syncUsageFromCloudflare()` 原使用无节流的 `Promise.all` 遍历全部账户，账户数多时会瞬时打出大量并发 CF 请求；改为 `mapConcurrent(accounts, 6, ...)` 限制并发度，并新增 `inFlightSyncPromise` 请求去重——同一时刻的多个同步请求合并为同一个 in-flight Promise，避免重复打 CF。
+- **AI 账户缓存快照与淘汰修正（backend `accountRouter`）**：`getAiAccountSnapshot()` 原只要缓存 key 存在就返回，当缓存值为空数组时会形成「永远命中空快照」的死状态；改为 `cached && cached.length > 0` 才算有效。`removeAccountFromAiCache()` 在列表清空后立即 `del` 缓存 key，避免残留空数组导致快照永不刷新。新建/更新账户时同步清理 AI 缓存（`accounts.ts` 调 `clearCache()`）。
+- **前端配额同步交互与内存/查询保护治理**：仪表盘新增「同步额度」入口（`DashboardView` + `quotaStore.fetchQuota(refresh)` 走 `?sync=true` 触发服务端同步），`loading` 与 `syncing` 状态分离，避免手动同步时整页 loading 闪烁；`AiStatsView` 配合调整配额统计展示。同时对 `App.vue` / `AccountsView` / `AiChatView` / `StorageView` / `TunnelsView` 做内存泄漏与查询保护治理——清理未释放的事件监听、定时器与未 abort 的请求，对渲染的用户输入 HTML 统一走 DOMPurify 净化，消除组件卸载后状态更新与 XSS 注入面。
+- **国际化补充**：`en.json` / `zh-CN.json` 各新增 `dashboard.syncQuota` / `dashboard.syncingQuota`（同步额度 / 同步中...）两条文案。
+- **工程规范与仓库卫生**：`.gitignore` 补充构建与归档产物（`dist/`、`*.zip`、`*.tar.gz`、`*.tgz`）与测试覆盖率输出（`coverage/`、`.vitest/`），并移除对 `.claude/` 的忽略；`AGENTS.md` 同步更新功能场景索引表。
+
+## [2.0.4] - 2026-08-19
+
+### 🐛 Bug 修复
+
+- **修复 DNS 记录编辑逻辑错误**：DNS 管理页「编辑记录」与「添加记录」此前共用同一套提交逻辑，实际始终调用 `POST` 创建接口，导致编辑操作变成「新增一条同名但内容不同的记录」，旧记录需手动删除；且编辑时会把 `id`/`meta` 等脏字段一并提交。现已拆分新增/编辑模式，编辑时走 `PUT` 更新接口、仅提交干净字段并禁用类型修改；编辑时「名称」字段自动转为相对名称（如 `www.example.com` → `www`，根记录 → `@`），与新增填写习惯一致，新增/编辑记录行为恢复正常（closes #46）。
+- **修复 DNS 记录 TTL 不生效**：开启代理（橙云）的记录 TTL 被 Cloudflare 强制为「自动」（`1`），此前自定义 TTL 被静默忽略。现已按代理状态处理：代理开启时禁用 TTL 输入并提示「代理记录固定使用自动 TTL」，提交时强制 `ttl: 1`；关闭代理时恢复默认 TTL，与 Cloudflare 官方控制台行为一致。
+- **修复 StorageView 中 D1 表列表变量名遮蔽 i18n 函数**：D1 数据库表列表渲染中 `v-for` 迭代变量名 `t` 遮蔽了 vue-i18n 的 `t()` 翻译函数，点击数据库加载表列表时抛出 `TypeError: e is not a function`。将循环变量重命名为 `table`（#45）。
+
+### 📝 文档
+
+- 补充 GitHub 社区标准文件（中英双语）：新增 Issue 模板（Bug 报告 / 功能请求 / 配置）与 PR 模板，以及 `CODE_OF_CONDUCT.md`、`CONTRIBUTING.md`、`SECURITY.md`（#44）。
+
+### 🔧 CI
+
+- 新增 PR 自动构建检查工作流（`.github/workflows/ci.yml`）：针对 master 的 PR 自动触发 backend / frontend / worker 三部分编译校验，任一失败则该 PR 状态检查变红，配合分支规则集（protect-master）阻止合并（#42）。
+
+## [2.0.2] - 2026-08-12
+
+### 🐛 Bug 修复
+
+- **修复 SOCKS5h / SOCKS4a 代理协议识别错误**：代理协议判断正则 `/^socks[45h]?:\/\//` 仅匹配单个字符，导致 `socks5h://` 与 `socks4a://` 被误判为 HTTP 代理，进而使用 `HttpsProxyAgent` 连接 SOCKS 服务端而失败（请求的还是 HTTP）。修正为 `/^socks([45][ah]?)?:\/\//`，正确识别 socks4 / socks4a / socks5 / socks5h 协议；Resin 代理池与账户专属代理、全局代理均受益。
+
+### 📝 文档
+
+- 根据 Cloudflare 权限改版更新 API Token 权限清单（closes #39）。
+- 更正 README 中 `CF_GLOBAL_KEY` 权限说明。
+
+### 🔧 CI
+
+- 统一 Cloudflare API Key 环境变量命名，新增 `CLOUDFLARE_API_KEY` 以兼容 API 密钥命名。
+
 ## [2.0.1] - 2026-08-10
 
 ### 🔧 优化

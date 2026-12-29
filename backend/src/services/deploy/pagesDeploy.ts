@@ -1,8 +1,9 @@
 import { Account } from '../../models/account';
 import { getDeployHeaders } from './headers';
-import { computeStaticAssetHash, getContentType, extractZipFiles } from '../staticAssets';
+import { computeStaticAssetHash, getContentType } from '../staticAssets';
 import { appLogger } from '../logger';
 import { proxyFetch } from '../proxyService';
+import { buildMultipartBody, type MultipartPart } from './uploadForm';
 
 const CF_BASE = 'https://api.cloudflare.com/client/v4';
 const MAX_RETRIES = 3;
@@ -188,7 +189,6 @@ export async function deployPages(
   }
 
   // Step 1: 获取 upload JWT
-  let jwt: string = '';
   const fetchJwt = async () => {
     const resp = await proxyFetch(`${CF_BASE}/accounts/${accountId}/pages/projects/${name}/upload-token`, {
       headers: { ...deployHeaders },
@@ -198,7 +198,7 @@ export async function deployPages(
     if (!json?.result?.jwt) throw new Error(`Upload token response missing jwt: ${JSON.stringify(json)}`);
     return json.result.jwt as string;
   };
-  jwt = await fetchJwt();
+  const jwt = await fetchJwt();
 
   // Step 2: 计算 hash + check-missing
   const manifest: Record<string, string> = {};
@@ -317,58 +317,57 @@ export async function deployPages(
   }
 
   // Step 4: 创建 deployment（与 wrangler 保持一致：可选字段仅在存在时添加）
-  const formData = new FormData();
-  formData.append('manifest', JSON.stringify(manifest));
+  // 手动构建 multipart：走代理时 node-fetch 无法序列化 FormData（CF 返回 415）
+  const deployParts: MultipartPart[] = [
+    { name: 'manifest', value: JSON.stringify(manifest) },
+  ];
 
   if (opts.branch) {
-    formData.append('branch', opts.branch);
+    deployParts.push({ name: 'branch', value: opts.branch });
   }
 
   if (opts.commitMessage) {
-    formData.append('commit_message', opts.commitMessage.length > 384
+    deployParts.push({ name: 'commit_message', value: opts.commitMessage.length > 384
       ? opts.commitMessage.slice(0, 384)
-      : opts.commitMessage);
+      : opts.commitMessage });
   }
 
   if (opts.commitHash) {
-    formData.append('commit_hash', opts.commitHash);
+    deployParts.push({ name: 'commit_hash', value: opts.commitHash });
   }
 
   if (opts.commitDirty !== undefined) {
-    formData.append('commit_dirty', String(opts.commitDirty));
+    deployParts.push({ name: 'commit_dirty', value: String(opts.commitDirty) });
   }
 
   for (const sf of specialFiles) {
     if (sf.name === '_worker.bundle') {
       // _worker.bundle 文件本身就是 wrangler 预先序列化好的 multipart/form-data 二进制
-      // 直接作为 Blob 原样上传，不要重新包装！
-      const view = new Uint8Array(sf.buffer.byteLength);
-      view.set(sf.buffer);
-      formData.append(sf.name, new Blob([view], { type: 'application/octet-stream' }), sf.name);
+      // 直接原样上传，不要重新包装！
+      deployParts.push({ name: sf.name, value: sf.buffer, filename: sf.name, contentType: 'application/octet-stream' });
     } else if (sf.name === '_worker.js') {
-      // _worker.js 是单文件 JS 入口，需要包装为 FormData(metadata + module)
-      const innerForm = new FormData();
-      innerForm.set('metadata', JSON.stringify({ main_module: '_worker.js' }));
-      innerForm.set('_worker.js', new File([sf.buffer.toString('utf-8')], '_worker.js'));
-      const wrappedBlob = await new Response(innerForm).blob();
-      formData.append(sf.name, wrappedBlob, sf.name);
+      // _worker.js 是单文件 JS 入口，需要包装为内层 multipart(metadata + module)
+      const inner = buildMultipartBody([
+        { name: 'metadata', value: JSON.stringify({ main_module: '_worker.js' }) },
+        { name: '_worker.js', value: sf.buffer.toString('utf-8'), filename: '_worker.js' },
+      ]);
+      deployParts.push({ name: sf.name, value: inner.body, filename: sf.name, contentType: inner.contentType });
     } else if (TEXT_SPECIAL_FILES.has(sf.name)) {
       // _routes.json / _headers / _redirects / functions-filepath-routing-config.json
-      // 全部 UTF-8 字符串 → new File([string])
-      const text = sf.buffer.toString('utf-8');
-      formData.append(sf.name, new File([text], sf.name));
+      // 全部 UTF-8 字符串 → 无 Content-Type（对齐 undici 对 File(type='') 的处理）
+      deployParts.push({ name: sf.name, value: sf.buffer.toString('utf-8'), filename: sf.name });
     } else {
-      const view = new Uint8Array(sf.buffer.byteLength);
-      view.set(sf.buffer);
-      formData.append(sf.name, new Blob([view], { type: sf.contentType }), sf.name);
+      deployParts.push({ name: sf.name, value: sf.buffer, filename: sf.name, contentType: sf.contentType });
     }
   }
+
+  const { body: deployBody, contentType: deployContentType } = buildMultipartBody(deployParts);
 
   const deployResp = await withRetry(() =>
     proxyFetch(`${CF_BASE}/accounts/${accountId}/pages/projects/${name}/deployments`, {
       method: 'POST',
-      headers: { ...deployHeaders },
-      body: formData,
+      headers: { ...deployHeaders, 'Content-Type': deployContentType },
+      body: deployBody,
     }, 300000, undefined, account),
   );
   const deployJson = await deployResp.json() as any;

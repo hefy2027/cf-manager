@@ -18,6 +18,7 @@
           :loading="modelsLoading"
           size="small"
           filterable
+          :render-label="renderModelLabel"
           @update:value="onModelChange"
         />
       </div>
@@ -28,6 +29,7 @@
           <n-button
             :type="mode === 'text-to-image' ? 'primary' : 'default'"
             style="flex: 1;"
+            :disabled="!supportsT2I"
             @click="switchMode('text-to-image')"
           >
             {{ t('aiImage.textToImage') }}
@@ -35,6 +37,7 @@
           <n-button
             :type="mode === 'image-to-image' ? 'primary' : 'default'"
             style="flex: 1;"
+            :disabled="!supportsI2I"
             @click="switchMode('image-to-image')"
           >
             {{ t('aiImage.imageToImage') }}
@@ -80,19 +83,19 @@
         </div>
         <n-collapse-transition :show="showAdvanced">
           <div class="advanced-body">
-            <!-- 步数（所有模型都有，但名称和范围不同） -->
-            <div class="param-row">
+            <!-- 步数（flux-1 用 steps；flux-2 固定 4 步不可调，故隐藏） -->
+            <div v-if="supportsNumSteps" class="param-row">
               <span class="param-label">{{ t('aiImage.steps') }}</span>
               <n-input-number
                 v-model:value="numSteps"
                 :min="1"
-                :max="isFlux ? 8 : 20"
+                :max="maxSteps"
                 size="small"
                 style="width: 100px;"
               />
             </div>
-            <!-- 宽高（仅 SDXL） -->
-            <template v-if="isSD">
+            <!-- 宽高（SD / dreamshaper / flux-2 / leonardo） -->
+            <template v-if="supportsSize">
               <div class="param-row">
                 <span class="param-label">{{ t('aiImage.width') }}</span>
                 <n-input-number v-model:value="width" :min="256" :max="2048" :step="64" size="small" style="width: 100px;" />
@@ -102,13 +105,13 @@
                 <n-input-number v-model:value="height" :min="256" :max="2048" :step="64" size="small" style="width: 100px;" />
               </div>
             </template>
-            <!-- 引导强度（仅 SDXL） -->
-            <div v-if="isSD" class="param-row">
+            <!-- 引导强度（SD / flux-2 / leonardo） -->
+            <div v-if="supportsGuidance" class="param-row">
               <span class="param-label">{{ t('aiImage.guidance') }}</span>
               <n-input-number v-model:value="guidance" :min="0" :max="20" :step="0.5" size="small" style="width: 100px;" />
             </div>
-            <!-- 反向提示词（仅 SDXL） -->
-            <div v-if="isSD" class="param-row" style="flex-direction: column; align-items: stretch;">
+            <!-- 反向提示词（SD / phoenix；lucid 与 flux-2 不支持） -->
+            <div v-if="supportsNegativePrompt" class="param-row" style="flex-direction: column; align-items: stretch;">
               <span class="param-label">{{ t('aiImage.negativePrompt') }}</span>
               <n-input
                 v-model:value="negativePrompt"
@@ -117,6 +120,17 @@
                 :rows="3"
                 size="small"
                 style="margin-top: 4px;"
+              />
+            </div>
+            <!-- 随机种子（除 flux-1 外均支持，用于结果可复现） -->
+            <div v-if="supportsSeed" class="param-row">
+              <span class="param-label">{{ t('aiImage.seed') }}</span>
+              <n-input-number
+                v-model:value="seed"
+                :min="0"
+                :max="4294967295"
+                size="small"
+                style="width: 140px;"
               />
             </div>
           </div>
@@ -179,6 +193,7 @@
 
 <script setup lang="ts">
 import { ref, computed, onMounted } from 'vue';
+import { renderPaidModelLabel } from '../utils/paidLabel';
 import { useMessage } from 'naive-ui';
 import { useI18n } from 'vue-i18n';
 import { accountsApi } from '../api/accounts';
@@ -199,7 +214,16 @@ interface GeneratedImage {
 const selectedAccount = ref('auto');
 const accountOptions = ref<{ label: string; value: string }[]>([]);
 const selectedModel = ref('');
-const modelOptions = ref<{ label: string; value: string }[]>([]);
+const modelOptions = ref<{ label: string; value: string; requirePaid?: boolean }[]>([]);
+// 付费模型 value 集合
+const paidModelValues = computed(() => new Set(
+  modelOptions.value.filter((o) => o.requirePaid).map((o) => o.value)
+));
+
+// naive-ui n-select 的 render-label 是函数 prop（不是 slot），须返回 VNode/字符串
+function renderModelLabel(option: any) {
+  return renderPaidModelLabel(option, !!option.value && paidModelValues.value.has(option.value));
+}
 const modelsLoading = ref(false);
 const prompt = ref('');
 const mode = ref<Mode>('text-to-image');
@@ -216,6 +240,7 @@ const numSteps = ref(4);
 const guidance = ref(7.5);
 const negativePrompt = ref('');
 const strength = ref(0.6);
+const seed = ref<number | null>(null);
 
 // 模型能力集合（从 API 获取）
 const t2iModels = ref<Set<string>>(new Set());
@@ -228,7 +253,23 @@ const previewData = ref<GeneratedImage | null>(null);
 // 模型族检测
 const isFlux = computed(() => selectedModel.value.includes('flux'));
 const isFlux2 = computed(() => selectedModel.value.includes('flux-2'));
-const isSD = computed(() => selectedModel.value.includes('stable-diffusion'));
+const isSD = computed(() => selectedModel.value.includes('stable-diffusion') || selectedModel.value.includes('dreamshaper'));
+const isLeonardo = computed(() => selectedModel.value.includes('leonardo'));
+const isPhoenix = computed(() => selectedModel.value.includes('phoenix'));
+const isFlux1 = computed(() => isFlux.value && !isFlux2.value);
+// 各高级参数按模型真实 schema 暴露（依据 Cloudflare 官方模型定义）
+const supportsNumSteps = computed(() => !isFlux2.value); // flux-2 固定 4 步不可调
+const supportsSize = computed(() => isSD.value || isFlux2.value || isLeonardo.value);
+const supportsGuidance = computed(() => isSD.value || isFlux2.value || isLeonardo.value);
+const supportsNegativePrompt = computed(() => isSD.value || isPhoenix.value); // lucid 不支持 negative_prompt
+const supportsSeed = computed(() => !isFlux1.value); // flux-1 不支持 seed，其余均支持
+const maxSteps = computed(() => {
+  if (isFlux1.value) return 8;
+  if (isSD.value) return 20;
+  if (isPhoenix.value) return 50;
+  if (isLeonardo.value) return 40;
+  return 50;
+});
 // 图生图支持：优先使用 API task 数据，兜底用模型名模式匹配
 // CF API 将所有图片模型归为 Text-to-Image，没有单独的 Image-to-Image task
 // 已知：SDXL 支持图生图，Flux 不支持
@@ -236,12 +277,12 @@ const supportsT2I = computed(() => t2iModels.value.has(selectedModel.value) || m
 const supportsI2I = computed(() => {
   // 优先查 API 返回的 image-to-image 列表
   if (i2iModels.value.has(selectedModel.value)) return true;
-  // 如果 API image-to-image 列表为空（CF API 不区分），用模型名兜底
+  // 如果 API image-to-image 列表为空（CF API 不区分），用白名单兜底。
+  // CF 运行时实测：仅 Flux 2（editing, multipart input_image_0）支持图像输入；
+  // SDXL base / lightning / dreamshaper 与 runwayml inpainting 均无法经 base64 通道图生图
+  //（前者无 image 张量 400；后者仅原生 image/mask 张量输入，inpainting 已从列表移除）。
   if (i2iModels.value.size === 0 && selectedModel.value) {
-    // Flux 2 支持 image editing（图生图），Flux 1 不支持
-    if (isFlux2.value) return true;
-    if (isFlux.value) return false; // Flux 1 不支持图生图
-    return true; // 其他模型（如 SDXL）默认支持
+    return isFlux2.value;
   }
   return false;
 });
@@ -271,6 +312,11 @@ function onModelChange() {
     width.value = 1024;
     height.value = 1024;
     guidance.value = 7.5;
+  } else if (isLeonardo.value) {
+    numSteps.value = isPhoenix.value ? 25 : 40; // phoenix 默认 25 / lucid 默认 40
+    width.value = 1024;
+    height.value = 1024;
+    guidance.value = isPhoenix.value ? 2 : 4.5; // phoenix 默认 2 / lucid 默认 4.5
   }
 }
 
@@ -283,10 +329,18 @@ function switchMode(m: Mode) {
 async function fetchAccounts() {
   try {
     const { data } = await accountsApi.getAll();
-    const accounts = (data.accounts || []).filter((a: any) => a.is_active && (a.enabled_features || '').includes('ai')).map((a: any) => ({
-      label: a.name,
-      value: a.account_id || String(a.id),
-    }));
+    const seen = new Set<string>();
+    const accounts = (data.accounts || [])
+      .filter((a: any) => a.is_active && (a.enabled_features || '').includes('ai'))
+      .map((a: any) => ({
+        label: a.name,
+        value: a.account_id || String(a.id),
+      }))
+      .filter((opt: { value: string }) => {
+        if (!opt.value || seen.has(opt.value)) return false;
+        seen.add(opt.value);
+        return true;
+      });
     accountOptions.value = [
       { label: '🤖 ' + t('ai.autoAssign'), value: 'auto' },
       ...accounts,
@@ -308,7 +362,7 @@ async function fetchModels() {
       fetch('/api/v1/models?task=image-to-image', { headers }),
     ]);
 
-    const models: { label: string; value: string }[] = [];
+    const models: { label: string; value: string; requirePaid?: boolean }[] = [];
     const seen = new Set<string>();
     const t2iSet = new Set<string>();
     const i2iSet = new Set<string>();
@@ -318,10 +372,12 @@ async function fetchModels() {
       const data = await resp1.json();
       for (const m of (data.data || [])) {
         const fullName = m.id || m.name;
+        // runwayml sd-v1-5-inpainting：CF 仅支持原生 image/mask 张量输入，OpenAI 兼容 base64 通道不可用，不展示
+        if (fullName.includes('inpainting')) continue;
         t2iSet.add(fullName);
         if (!seen.has(fullName)) {
           seen.add(fullName);
-          models.push({ label: fullName.replace(/^@cf\//, ''), value: fullName });
+          models.push({ label: fullName.replace(/^@cf\//, ''), value: fullName, requirePaid: !!m.require_workers_paid });
         }
       }
     }
@@ -331,10 +387,12 @@ async function fetchModels() {
       const data = await resp2.json();
       for (const m of (data.data || [])) {
         const fullName = m.id || m.name;
+        // inpainting 不展示（同上：CF 原生张量通道，无 OpenAI 兼容 base64 mask）
+        if (fullName.includes('inpainting')) continue;
         i2iSet.add(fullName);
         if (!seen.has(fullName)) {
           seen.add(fullName);
-          models.push({ label: fullName.replace(/^@cf\//, ''), value: fullName });
+          models.push({ label: fullName.replace(/^@cf\//, ''), value: fullName, requirePaid: !!m.require_workers_paid });
         }
       }
     }
@@ -375,6 +433,45 @@ function onUploadChange(options: { fileList: any[] }) {
   }
 }
 
+/**
+ * 压缩参考图为 JPEG 并保证 base64 体积 ≤ maxBytes。
+ * 目的：CF Workers AI 的 multipart/form-data 单 part 上限 1MB（flux-2 editing input_image_0 等），
+ * 上传原图 base64 易超限导致 400。压缩保持长宽比，按需缩放最长边到 1024 并调整 JPEG 质量。
+ */
+async function compressForUpload(b64: string, maxBytes = 900 * 1024): Promise<string> {
+  const approxBytes = Math.floor(b64.length * 0.75);
+  if (approxBytes <= maxBytes) return b64;
+  return new Promise<string>((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      const MAX_SIDE = 1024;
+      let { width: w, height: h } = img;
+      if (w > MAX_SIDE || h > MAX_SIDE) {
+        if (w >= h) { h = Math.round(h * (MAX_SIDE / w)); w = MAX_SIDE; }
+        else { w = Math.round(w * (MAX_SIDE / h)); h = MAX_SIDE; }
+      }
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return resolve(b64);
+      ctx.drawImage(img, 0, 0, w, h);
+      const sizeOf = (s: string) => Math.floor(s.length * 0.75);
+      let q = 0.85;
+      let out = canvas.toDataURL('image/jpeg', q);
+      while (sizeOf(out) > maxBytes && q > 0.35) {
+        q = Math.max(0.35, q - 0.1);
+        out = canvas.toDataURL('image/jpeg', q);
+      }
+      resolve(out.split(',')[1] || b64);
+    };
+    img.onerror = () => resolve(b64);
+    img.src = `data:image/png;base64,${b64}`;
+  });
+}
+
+
+
 async function generate() {
   if (!canGenerate.value) return;
 
@@ -392,18 +489,20 @@ async function generate() {
     };
 
     if (mode.value === 'image-to-image' && uploadedImage.value) {
-      body.image = uploadedImage.value;
+      // CF multipart 单 part 1MB 上限：参考图过大时缩放到最长边 1024 + JPEG 压缩
+      body.image = await compressForUpload(uploadedImage.value);
       if (isSD.value) body.strength = strength.value;
     }
 
-    // 高级参数（根据模型族发送对应参数）
-    if (numSteps.value) body.num_steps = numSteps.value;
-    if (isSD.value) {
+    // 高级参数（按模型真实 schema 发送，后端按模型族二次过滤）
+    if (supportsNumSteps.value && numSteps.value) body.num_steps = numSteps.value;
+    if (supportsSize.value) {
       if (width.value) body.width = width.value;
       if (height.value) body.height = height.value;
-      if (guidance.value) body.guidance = guidance.value;
-      if (negativePrompt.value.trim()) body.negative_prompt = negativePrompt.value.trim();
     }
+    if (supportsGuidance.value && guidance.value) body.guidance = guidance.value;
+    if (supportsNegativePrompt.value && negativePrompt.value.trim()) body.negative_prompt = negativePrompt.value.trim();
+    if (supportsSeed.value && seed.value !== null && seed.value !== undefined) body.seed = seed.value;
 
     const response = await fetch('/api/v1/images/generations', {
       method: 'POST',
@@ -471,11 +570,10 @@ function reusePrompt(img: GeneratedImage) {
   selectedModel.value = img.model;
 
   // 如果模型支持图生图，自动切换到图生图模式并使用生成的图片作为参考图
-  // 使用与 supportsI2I 相同的混合判断逻辑
+  // 使用与 supportsI2I 相同的白名单（仅 Flux 2 editing 支持图像输入；SD 系 / inpainting / leonardo 不支持）
   const modelIsFlux2 = img.model.includes('flux-2');
-  const modelIsFlux1 = img.model.includes('flux') && !modelIsFlux2;
   const modelSupportsImg2Img = i2iModels.value.has(img.model)
-    || (i2iModels.value.size === 0 && (modelIsFlux2 || !modelIsFlux1));
+    || (i2iModels.value.size === 0 && modelIsFlux2);
   if (modelSupportsImg2Img) {
     mode.value = 'image-to-image';
     uploadedImage.value = img.b64;
@@ -524,7 +622,7 @@ onMounted(() => {
   gap: 10px;
   overflow-y: auto;
   background: var(--app-bg-card);
-  border: 1px solid var(--app-border);
+  border: 1px solid var(--app-border-input);
   border-radius: 8px;
   padding: 12px;
 }
@@ -596,7 +694,7 @@ onMounted(() => {
 .ai-image-main {
   flex: 1;
   overflow-y: auto;
-  border: 1px solid var(--app-border);
+  border: 1px solid var(--app-border-input);
   border-radius: 8px;
   padding: 16px;
   background: var(--app-bg-secondary);
@@ -629,7 +727,7 @@ onMounted(() => {
 
 .ai-image-card {
   position: relative;
-  border: 1px solid var(--app-border);
+  border: 1px solid var(--app-border-input);
   border-radius: 8px;
   overflow: hidden;
   background: var(--app-bg-card);

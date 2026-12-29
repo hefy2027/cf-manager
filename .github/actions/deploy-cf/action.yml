@@ -1,10 +1,14 @@
 name: Deploy to Cloudflare Pages
 description: CF Manager 部署到 Cloudflare Pages 的公共逻辑（D1/KV/构建/部署）
 
-# Composite Action —— 由 deploy-cf.yml / deploy-cf-secret.yml 调用
-# 调用方负责设置 env: CLOUDFLARE_API_KEY, CLOUDFLARE_EMAIL, ENCRYPTION_KEY, API_SECRET
-# CLOUDFLARE_API_KEY 可传入 API Token 或 Global API Key；本 action 会自动检测认证类型。
-# 所有部署逻辑集中在此文件，新增表/列迁移只需编辑 schema.sql / migrations.sql
+# Composite Action —— 由 deploy-cf.yml / deploy-cf-secret.yml / deploy-cf-token.yml 调用
+# 调用方负责设置 env（二选一即可，见 cf-auth.sh）：
+#   推荐：CLOUDFLARE_API_TOKEN
+#   legacy：CLOUDFLARE_GLOBAL_KEY + CLOUDFLARE_EMAIL
+# 另外设置：ENCRYPTION_KEY, API_SECRET
+# 所有部署逻辑集中在此文件。新增表：编辑 worker/src/db/schema.sql（当前完整 schema 的单一真相源）；
+# 新增/改列等演进：在 worker/src/db/migrations/ 新增带版本号的 .sql，由 migrate.mjs 记录到
+# D1 的 _migrations 表、仅执行一次（解决逐行 migrations.sql 的手工同步与冗余问题）。
 
 inputs:
   project_name:
@@ -42,113 +46,40 @@ runs:
       shell: bash
       run: npm install -g wrangler
 
-    - name: Detect Cloudflare credential type
-      shell: bash
-      run: |
-        CREDENTIAL="$CLOUDFLARE_API_KEY"
-        if [ -z "$CREDENTIAL" ]; then
-          echo "ERROR: CF_API_KEY 未配置或当前 GitHub Environment 无法读取该 Secret"
-          exit 1
-        fi
-
-        # API Token 和 Global API Key 没有可靠的本地格式标识，优先调用 Token
-        # 验证端点判断；验证失败后再按 Global API Key + Email 验证。
-        TOKEN_VERIFY_RESPONSE=$(curl -sS "https://api.cloudflare.com/client/v4/user/tokens/verify" \
-          -H "Authorization: Bearer $CREDENTIAL" \
-          -H "Content-Type: application/json" || true)
-        TOKEN_IS_VALID=$(printf '%s' "$TOKEN_VERIFY_RESPONSE" | jq -r \
-          '(.success == true) and (.result.status == "active")' 2>/dev/null || printf 'false')
-
-        if [ "$TOKEN_IS_VALID" = "true" ]; then
-          echo "Cloudflare credential type: API Token"
-          echo "CF_AUTH_TYPE=token" >> "$GITHUB_ENV"
-          echo "CLOUDFLARE_API_TOKEN=$CREDENTIAL" >> "$GITHUB_ENV"
-          # Wrangler 优先识别 API Token，清空 Global Key 以避免选错认证方式。
-          echo "CLOUDFLARE_API_KEY=" >> "$GITHUB_ENV"
-          exit 0
-        fi
-
-        if [ -z "$CLOUDFLARE_EMAIL" ]; then
-          echo "ERROR: 提供的 CF_API_KEY 不是有效 API Token；按 Global API Key 使用时必须配置 CF_EMAIL"
-          exit 1
-        fi
-
-        GLOBAL_KEY_VERIFY_RESPONSE=$(curl -sS "https://api.cloudflare.com/client/v4/user" \
-          -H "X-Auth-Email: $CLOUDFLARE_EMAIL" \
-          -H "X-Auth-Key: $CREDENTIAL" \
-          -H "Content-Type: application/json" || true)
-        GLOBAL_KEY_IS_VALID=$(printf '%s' "$GLOBAL_KEY_VERIFY_RESPONSE" | jq -r \
-          '.success == true' 2>/dev/null || printf 'false')
-
-        if [ "$GLOBAL_KEY_IS_VALID" != "true" ]; then
-          echo "ERROR: CF_API_KEY 既不是有效 API Token，也无法作为 Global API Key 通过认证"
-          printf '%s' "$GLOBAL_KEY_VERIFY_RESPONSE" | jq -r '.errors[]?.message' 2>/dev/null || true
-          exit 1
-        fi
-
-        echo "Cloudflare credential type: Global API Key"
-        echo "CF_AUTH_TYPE=global_key" >> "$GITHUB_ENV"
-        echo "CLOUDFLARE_API_TOKEN=" >> "$GITHUB_ENV"
-
     - name: Resolve Cloudflare Account ID
       shell: bash
       run: |
-        if [ "$CF_AUTH_TYPE" = "token" ]; then
-          ACCOUNTS_RESPONSE=$(curl -sS "https://api.cloudflare.com/client/v4/accounts?per_page=50" \
-            -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" || true)
-        else
-          ACCOUNTS_RESPONSE=$(curl -sS "https://api.cloudflare.com/client/v4/accounts?per_page=50" \
-            -H "X-Auth-Email: $CLOUDFLARE_EMAIL" \
-            -H "X-Auth-Key: $CLOUDFLARE_API_KEY" || true)
-        fi
-
-        ACCOUNT_ID=$(printf '%s' "$ACCOUNTS_RESPONSE" | jq -r '.result[0].id // empty' 2>/dev/null || true)
-        if [ -z "$ACCOUNT_ID" ]; then
-          # 兼容无法列出账户、但 Token 已限定到单一账户的情况。
-          ACCOUNT_ID=$(wrangler whoami 2>/dev/null | grep -oE '[0-9a-f]{32}' | head -1 || true)
-        fi
+        source "${{ github.action_path }}/cf-auth.sh"
+        echo "认证方式: $(cf_auth_type)"
+        ACCOUNT_ID="$(cf_resolve_account_id)"
         if [ -z "$ACCOUNT_ID" ]; then
           echo "WARNING: 无法获取 Account ID（多账户或认证异常），D1/KV 操作可能失败"
         else
           echo "Resolved Account ID: $ACCOUNT_ID"
         fi
-        echo "CLOUDFLARE_ACCOUNT_ID=$ACCOUNT_ID" >> "$GITHUB_ENV"
+        echo "CLOUDFLARE_ACCOUNT_ID=$ACCOUNT_ID" >> $GITHUB_ENV
 
     - name: Setup D1 database
       id: d1
       shell: bash
       run: |
+        source "${{ github.action_path }}/cf-auth.sh"
         DB_NAME="${{ inputs.d1_database_name }}"
 
-        ACCOUNT_ID="$CLOUDFLARE_ACCOUNT_ID"
-        if [ -z "$ACCOUNT_ID" ]; then
-          ACCOUNT_ID=$(wrangler whoami 2>/dev/null | grep -oE '[0-9a-f]{32}' | head -1 || echo "")
+        ACCOUNT_ID="$(cf_resolve_account_id)"
+        if [ -n "$ACCOUNT_ID" ]; then
           echo "CLOUDFLARE_ACCOUNT_ID=$ACCOUNT_ID" >> $GITHUB_ENV
-        fi
-        if [ -z "$ACCOUNT_ID" ]; then
+        else
           echo "WARNING: 无法解析 Account ID，D1 操作可能失败"
         fi
 
-        # 用 CF REST API 查询 D1 列表（绕开 wrangler d1 list --json 在 4.x 的兼容性问题）
-        cloudflare_api_request() {
-          local REQUEST_METHOD="$1"
-          local REQUEST_URL="$2"
-          local REQUEST_BODY="${3:-}"
-          local -a AUTH_ARGS=()
-          local -a BODY_ARGS=()
+        # 认证参数（API Token → Bearer；否则 legacy X-Auth-*）；无凭证直接失败
+        cf_auth_args || exit 1
 
-          if [ "$CF_AUTH_TYPE" = "token" ]; then
-            AUTH_ARGS=(-H "Authorization: Bearer $CLOUDFLARE_API_TOKEN")
-          else
-            AUTH_ARGS=(-H "X-Auth-Email: $CLOUDFLARE_EMAIL" -H "X-Auth-Key: $CLOUDFLARE_API_KEY")
-          fi
-          if [ -n "$REQUEST_BODY" ]; then
-            BODY_ARGS=(-H "Content-Type: application/json" --data "$REQUEST_BODY")
-          fi
-          curl -sS -X "$REQUEST_METHOD" "$REQUEST_URL" "${AUTH_ARGS[@]}" "${BODY_ARGS[@]}"
-        }
+        # 用 CF REST API 查询 D1 列表（绕开 wrangler d1 list --json 在 4.x 的兼容性问题）
         list_d1() {
-          cloudflare_api_request GET "https://api.cloudflare.com/client/v4/accounts/$ACCOUNT_ID/d1/database"
+          curl -s -X GET "https://api.cloudflare.com/client/v4/accounts/$ACCOUNT_ID/d1/database" \
+            "${CF_AUTH_ARGS[@]}"
         }
         DB_LIST=$(list_d1)
         echo "=== CF REST API 查询 D1 数据库结果 ==="
@@ -180,7 +111,8 @@ runs:
             mapfile -t D1_TABLE_NAMES < <(
               sed -nE 's/^CREATE TABLE IF NOT EXISTS[[:space:]]+([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*\($/\1/p' worker/src/db/schema.sql
             )
-            if [ "${#D1_TABLE_NAMES[@]}" -eq 0 ]; then
+            D1_TABLE_NAMES+=("_migrations")
+            if [ "${#D1_TABLE_NAMES[@]}" -eq 1 ]; then
               echo "ERROR: 无法从 worker/src/db/schema.sql 读取 D1 表名"
               exit 1
             fi
@@ -194,50 +126,58 @@ runs:
           fi
         fi
 
+        # 数据库 ID 是后续 wrangler.toml 与部署的必需项，缺失时立即失败，
+        # 否则会把 database_id = "" 写进 wrangler.toml，报错推迟到 pages deploy 才出现
+        if [ -z "$DB_ID" ]; then
+          echo "ERROR: 无法获取 D1 数据库 ID（数据库 $DB_NAME 创建后仍查询不到）"
+          exit 1
+        fi
+
         echo "database_id=$DB_ID" >> $GITHUB_OUTPUT
 
-    - name: Run D1 migrations (auto-detect & fix missing tables/columns)
+    - name: Ensure schema & run D1 migrations (versioned)
       shell: bash
       run: |
         DB_NAME="${{ inputs.d1_database_name }}"
-
-        echo "=== Step 1: Ensure all tables exist (CREATE TABLE IF NOT EXISTS) ==="
-        # schema.sql 全部使用 CREATE TABLE IF NOT EXISTS，对已有表安全无副作用
-        # 这会自动补齐旧版部署中缺失的表（如 catalog_sources、app_settings 等）
-        wrangler d1 execute "$DB_NAME" --file=worker/src/db/schema.sql --remote
-
-        echo "=== Step 2: Column-level migrations (add missing columns, skip if exists) ==="
-        # 迁移语句统一维护在 migrations.sql 中，新增列时只需编辑该文件，无需修改本工作流
-        # D1 不支持 IF NOT EXISTS 语法，已存在的列会报错，用 || true 静默跳过
-        while IFS= read -r line; do
-          line=$(echo "$line" | sed 's/--.*$//' | xargs)
-          [ -z "$line" ] && continue
-          wrangler d1 execute "$DB_NAME" --command="$line" --remote 2>/dev/null || true
-        done < worker/src/db/migrations.sql
-
-        echo "=== Migration complete ==="
+        echo "=== Step 1: 确保全部表存在（schema.sql 的 CREATE TABLE IF NOT EXISTS，对已有表安全，会给旧库补新建表）==="
+        wrangler d1 execute "$DB_NAME" --file=worker/src/db/schema.sql --remote 2>&1 || {
+          echo "::error::schema.sql 执行失败"
+          exit 1
+        }
+        echo "=== Step 2: 版本化迁移（_migrations 记录，每条仅执行一次）==="
+        node worker/scripts/migrate.mjs
+      env:
+        D1_NAME: ${{ inputs.d1_database_name }}
 
     - name: Seed deployment account (full wipe only)
       id: seed
       if: ${{ inputs.full_wipe == 'true' }}
       shell: bash
       run: |
+        source "${{ github.action_path }}/cf-auth.sh"
         DB_NAME="${{ inputs.d1_database_name }}"
-        if [ "$CF_AUTH_TYPE" = "token" ]; then
-          API_CREDENTIAL="$CLOUDFLARE_API_TOKEN"
-        else
-          API_CREDENTIAL="$CLOUDFLARE_API_KEY"
-        fi
-        API_EMAIL="$CLOUDFLARE_EMAIL"
         ENC_KEY="$ENCRYPTION_KEY"
 
-        # 获取 Account ID（复用前面解析的 job 环境变量，避免重复 whoami）
+        # 按认证方式取凭证 —— accounts.auth_type 的 CHECK 约束只接受 ('token','global_key')，
+        # 且两类凭证落在不同列：token → api_token（无邮箱）；global_key → api_key + email
+        AUTH_TYPE="$(cf_auth_type)"
+        if [ "$AUTH_TYPE" = "token" ]; then
+          SEED_SECRET="$CLOUDFLARE_API_TOKEN"
+        else
+          SEED_SECRET="$CLOUDFLARE_GLOBAL_KEY"
+        fi
+        if [ -z "$SEED_SECRET" ]; then
+          echo "ERROR: 缺少部署凭证，无法写入种子账户" >&2
+          exit 1
+        fi
+
+        # 获取 Account ID（复用前面解析的job 环境变量，避免重复 whoami）
         ACCOUNT_ID="$CLOUDFLARE_ACCOUNT_ID"
         if [ -z "$ACCOUNT_ID" ]; then
           echo "WARNING: 无法获取 Account ID，account_id 将为空"
         fi
 
-        # 使用 Node.js 加密 API Key（与 worker/src/services/encryption.ts 算法一致）
+        # 使用 Node.js 加密凭证（与 worker/src/services/encryption.ts 算法一致）
         ENCRYPTED=$(node -e "
           const crypto = require('node:crypto');
           const text = process.argv[1], rawKey = process.argv[2];
@@ -251,13 +191,13 @@ runs:
               console.log(Buffer.from(iv).toString('hex') + ':' + Buffer.from(encrypted).toString('hex'));
             });
           });
-        " "$API_CREDENTIAL" "$ENC_KEY")
+        " "$SEED_SECRET" "$ENC_KEY")
 
-        echo "插入部署账户..."
-        if [ "$CF_AUTH_TYPE" = "token" ]; then
-          wrangler d1 execute "$DB_NAME" --remote --command="INSERT INTO accounts (name, auth_type, api_token, account_id, enabled_features) VALUES ('Deploy Account', 'token', '$ENCRYPTED', '$ACCOUNT_ID', 'ai,workers,browser_render,dns,storage')"
+        echo "插入部署账户（auth_type=$AUTH_TYPE）..."
+        if [ "$AUTH_TYPE" = "token" ]; then
+          wrangler d1 execute "$DB_NAME" --remote --command="INSERT INTO accounts (name, auth_type, api_token, email, account_id, enabled_features) VALUES ('Deploy Account', 'token', '$ENCRYPTED', NULL, '$ACCOUNT_ID', 'ai,workers,browser_render,dns,storage')"
         else
-          wrangler d1 execute "$DB_NAME" --remote --command="INSERT INTO accounts (name, auth_type, api_key, email, account_id, enabled_features) VALUES ('Deploy Account', 'global_key', '$ENCRYPTED', '$API_EMAIL', '$ACCOUNT_ID', 'ai,workers,browser_render,dns,storage')"
+          wrangler d1 execute "$DB_NAME" --remote --command="INSERT INTO accounts (name, auth_type, api_key, email, account_id, enabled_features) VALUES ('Deploy Account', 'global_key', '$ENCRYPTED', '$CLOUDFLARE_EMAIL', '$ACCOUNT_ID', 'ai,workers,browser_render,dns,storage')"
         fi
 
         # 获取刚插入的账户 ID（用于演示模式保护）
@@ -276,39 +216,25 @@ runs:
       id: kv
       shell: bash
       run: |
+        source "${{ github.action_path }}/cf-auth.sh"
         KV_NAME="${{ inputs.kv_namespace_name }}"
 
-        # Account ID：优先复用前面解析的，否则回退 whoami（legacy 认证）
-        ACCOUNT_ID="$CLOUDFLARE_ACCOUNT_ID"
-        if [ -z "$ACCOUNT_ID" ]; then
-          ACCOUNT_ID=$(wrangler whoami 2>/dev/null | grep -oE '[0-9a-f]{32}' | head -1 || echo "")
+        # Account ID：优先复用前面解析的，否则回退 whoami
+        ACCOUNT_ID="$(cf_resolve_account_id)"
+        if [ -n "$ACCOUNT_ID" ]; then
           echo "CLOUDFLARE_ACCOUNT_ID=$ACCOUNT_ID" >> $GITHUB_ENV
-        fi
-        if [ -z "$ACCOUNT_ID" ]; then
+        else
           echo "WARNING: 无法解析 Account ID，KV 操作可能失败"
         fi
 
+        # 认证参数（API Token → Bearer；否则 legacy X-Auth-*）；无凭证直接失败
+        cf_auth_args || exit 1
+
         # 用 CF REST API 查询（绕开 wrangler kv namespace list --json 在 4.x 的兼容性问题，
         # 同时保证 account 上下文与后续 wrangler 调用一致）
-        cloudflare_api_request() {
-          local REQUEST_METHOD="$1"
-          local REQUEST_URL="$2"
-          local REQUEST_BODY="${3:-}"
-          local -a AUTH_ARGS=()
-          local -a BODY_ARGS=()
-
-          if [ "$CF_AUTH_TYPE" = "token" ]; then
-            AUTH_ARGS=(-H "Authorization: Bearer $CLOUDFLARE_API_TOKEN")
-          else
-            AUTH_ARGS=(-H "X-Auth-Email: $CLOUDFLARE_EMAIL" -H "X-Auth-Key: $CLOUDFLARE_API_KEY")
-          fi
-          if [ -n "$REQUEST_BODY" ]; then
-            BODY_ARGS=(-H "Content-Type: application/json" --data "$REQUEST_BODY")
-          fi
-          curl -sS -X "$REQUEST_METHOD" "$REQUEST_URL" "${AUTH_ARGS[@]}" "${BODY_ARGS[@]}"
-        }
         list_kv() {
-          cloudflare_api_request GET "https://api.cloudflare.com/client/v4/accounts/$ACCOUNT_ID/storage/kv/namespaces"
+          curl -s -X GET "https://api.cloudflare.com/client/v4/accounts/$ACCOUNT_ID/storage/kv/namespaces" \
+            "${CF_AUTH_ARGS[@]}"
         }
         KV_LIST_FULL=$(list_kv)
 
@@ -332,14 +258,13 @@ runs:
         fi
 
         if [ "${{ inputs.full_wipe }}" = "true" ]; then
-          # 与 D1 一样保留 namespace ID，避免现有 Pages Deployment 的 KV
-          # binding 指向已删除资源。每轮删除第一页，直到 namespace 为空；
-          # 删除过程中继续使用 cursor 可能因结果集变化而跳过键。
+          # 保留 namespace ID，避免现有 Pages Deployment 的 KV binding 指向已删除资源。
+          # 每轮删除第一页，避免删除过程中继续使用 cursor 而跳过键。
           echo "完全覆盖模式：保留 KV namespace ID 并清空所有键..."
           KV_DELETED_KEY_COUNT=0
           while true; do
             KV_KEYS_URL="https://api.cloudflare.com/client/v4/accounts/$ACCOUNT_ID/storage/kv/namespaces/$KV_ID/keys?limit=1000"
-            KV_KEYS_RESPONSE=$(cloudflare_api_request GET "$KV_KEYS_URL")
+            KV_KEYS_RESPONSE=$(curl -sS -X GET "$KV_KEYS_URL" "${CF_AUTH_ARGS[@]}")
             if ! KV_KEY_NAMES=$(printf '%s' "$KV_KEYS_RESPONSE" | jq -e -c '
               if .success != true or (.result | type) != "array" then
                 error("invalid KV key list response")
@@ -357,8 +282,11 @@ runs:
             fi
 
             KV_BULK_DELETE_URL="https://api.cloudflare.com/client/v4/accounts/$ACCOUNT_ID/storage/kv/namespaces/$KV_ID/bulk"
-            KV_DELETE_RESPONSE=$(cloudflare_api_request DELETE "$KV_BULK_DELETE_URL" "$KV_KEY_NAMES")
-
+            KV_DELETE_RESPONSE=$(curl -sS -X DELETE \
+              "$KV_BULK_DELETE_URL" \
+              -H "Content-Type: application/json" \
+              "${CF_AUTH_ARGS[@]}" \
+              --data "$KV_KEY_NAMES")
             KV_DELETE_SUCCEEDED=$(printf '%s' "$KV_DELETE_RESPONSE" | jq -r '.success == true')
             if [ "$KV_DELETE_SUCCEEDED" != "true" ]; then
               echo "ERROR: 清空 KV namespace 失败"
@@ -383,10 +311,26 @@ runs:
         sed -i "s/id = \"YOUR_KV_NAMESPACE_ID\"/id = \"${{ steps.kv.outputs.kv_namespace_id }}\"/" wrangler.toml
         sed -i "s/^name = \".*\"/name = \"${{ inputs.project_name }}\"/" wrangler.toml
 
+    # 恢复 worker 与 frontend 的 node_modules 缓存（与 CI 保持完全相同的 Cache Key，自动复用 CI 产出的缓存）
+    - name: Cache worker node_modules
+      id: cache-worker
+      uses: actions/cache@v5
+      with:
+        path: worker/node_modules
+        key: worker-node-${{ hashFiles('worker/package-lock.json') }}
+
+    - name: Cache frontend node_modules
+      id: cache-frontend
+      uses: actions/cache@v5
+      with:
+        path: frontend/node_modules
+        key: frontend-node-${{ hashFiles('frontend/package-lock.json') }}
+
     - name: Install worker dependencies
+      if: steps.cache-worker.outputs.cache-hit != 'true'
       working-directory: worker
       shell: bash
-      run: npm install
+      run: npm ci
 
     - name: Build
       working-directory: worker
@@ -407,8 +351,11 @@ runs:
       id: secrets
       shell: bash
       run: |
+        source "${{ github.action_path }}/cf-auth.sh"
         PROJECT="${{ inputs.project_name }}"
         DB_NAME="${{ inputs.d1_database_name }}"
+        AUTH_TYPE="$(cf_auth_type)"
+        ACCOUNT_ID="$CLOUDFLARE_ACCOUNT_ID"
 
         # 使用 here-string 传入，并用 $VAR 引用 job 环境变量，避免明文出现在回显的脚本里
         wrangler pages secret put ENCRYPTION_KEY --project-name "$PROJECT" <<< "$ENCRYPTION_KEY"
@@ -416,29 +363,35 @@ runs:
           wrangler pages secret put API_SECRET --project-name "$PROJECT" <<< "$API_SECRET"
         fi
 
-        # 演示模式：保护部署账户（仅 demo_mode=true 时启用）。full_wipe 时直接使用
-        # seed 步骤输出；已有数据库则按凭据类型及 Cloudflare Account ID 查找。
+        # 演示模式：保护部署账户（仅 demo_mode=true 时启用）
+        # 匹配键随认证方式而变——API Token 认证没有邮箱，只能按 Cloudflare Account ID匹配：
+        #   token      → accounts.account_id = Cloudflare Account ID
+        #   global_key → accounts.email      = 部署邮箱（CLOUDFLARE_EMAIL）
+        # 无论本次是否为 full_wipe（full_wipe 时seed 写入的账户也带相同的匹配键）。
+        DEMO_IDS=""
+        DEMO_DESC=""
+        MATCH_SQL=""
         if [ "${{ inputs.demo_mode }}" = "true" ]; then
-          DEMO_IDS="${{ steps.seed.outputs.deploy_account_id }}"
-          if [ -z "$DEMO_IDS" ] && [ "$CF_AUTH_TYPE" = "token" ] && [ -n "$CLOUDFLARE_ACCOUNT_ID" ]; then
-            ESC_ACCOUNT_ID=$(printf '%s' "$CLOUDFLARE_ACCOUNT_ID" | sed "s/'/''/g")
-            DEMO_IDS=$(wrangler d1 execute "$DB_NAME" --remote --command="SELECT GROUP_CONCAT(id) AS ids FROM accounts WHERE auth_type='token' AND account_id='$ESC_ACCOUNT_ID'" --json 2>/dev/null | node -e "
-              const input = require('fs').readFileSync('/dev/stdin','utf8');
-              try {
-                const data = JSON.parse(input);
-                const row = Array.isArray(data) ? data[0] : data;
-                const ids = row?.results?.[0]?.ids ?? '';
-                if (ids) console.log(ids);
-              } catch(e) {}
-            " || echo "")
-          fi
-
-          DEPLOY_EMAIL="$CLOUDFLARE_EMAIL"
-          if [ -z "$DEMO_IDS" ] && [ -n "$DEPLOY_EMAIL" ]; then
-            echo "演示模式已启用，根据部署邮箱查询账户 ID: $DEPLOY_EMAIL"
+          if [ "$AUTH_TYPE" = "token" ]; then
+            if cf_assert_account_id "$ACCOUNT_ID"; then
+              echo "演示模式已启用（API Token），根据 Cloudflare Account ID 查询账户 ID: $ACCOUNT_ID"
+              MATCH_SQL="SELECT GROUP_CONCAT(id) AS ids FROM accounts WHERE account_id='$ACCOUNT_ID'"
+            else
+              echo "未获取到合法的 Cloudflare Account ID，跳过 DEMO_ACCOUNT_IDS 设置"
+              DEMO_DESC="(无合法 Account ID)"
+            fi
+          elif [ -n "$CLOUDFLARE_EMAIL" ]; then
+            echo "演示模式已启用（Global API Key），根据部署邮箱查询账户 ID: $CLOUDFLARE_EMAIL"
             # 转义单引号，避免 email 含引号导致 SQL 语法错误
-            ESC_EMAIL=$(printf '%s' "$DEPLOY_EMAIL" | sed "s/'/''/g")
-            DEMO_IDS=$(wrangler d1 execute "$DB_NAME" --remote --command="SELECT GROUP_CONCAT(id) AS ids FROM accounts WHERE email='$ESC_EMAIL'" --json 2>/dev/null | node -e "
+            ESC_EMAIL=$(printf '%s' "$CLOUDFLARE_EMAIL" | sed "s/'/''/g")
+            MATCH_SQL="SELECT GROUP_CONCAT(id) AS ids FROM accounts WHERE email='$ESC_EMAIL'"
+          else
+            echo "未获取到部署邮箱，跳过 DEMO_ACCOUNT_IDS 设置"
+            DEMO_DESC="(无邮箱)"
+          fi
+
+          if [ -n "$MATCH_SQL" ]; then
+            DEMO_IDS=$(wrangler d1 execute "$DB_NAME" --remote --command="$MATCH_SQL" --json 2>/dev/null | node -e "
               const input = require('fs').readFileSync('/dev/stdin','utf8');
               try {
                 const data = JSON.parse(input);
@@ -447,45 +400,41 @@ runs:
                 if (ids) console.log(ids);
               } catch(e) {}
             " || echo "")
+            if [ -n "$DEMO_IDS" ]; then
+              echo "保护部署账户 IDs: $DEMO_IDS"
+              echo "$DEMO_IDS" | wrangler pages secret put DEMO_ACCOUNT_IDS --project-name "$PROJECT"
+              DEMO_DESC="$DEMO_IDS"
+            else
+              echo "未在 D1 中找到匹配的部署账户，跳过 DEMO_ACCOUNT_IDS 设置"
+              DEMO_DESC="(无匹配账户)"
+            fi
           fi
-
-          if [ -n "$DEMO_IDS" ]; then
-            echo "保护部署账户 IDs: $DEMO_IDS"
-            echo "$DEMO_IDS" | wrangler pages secret put DEMO_ACCOUNT_IDS --project-name "$PROJECT"
-          else
-            echo "未在 D1 中找到匹配部署凭据的账户，跳过 DEMO_ACCOUNT_IDS 设置"
-          fi
-          if [ -z "$DEMO_IDS" ]; then
-            DEMO_IDS="(无匹配账户)"
-          fi
-          printf 'demo_ids=%s\n' "$DEMO_IDS" >> "$GITHUB_OUTPUT"
         else
           echo "演示模式已关闭，所有账户均可自由编辑/删除"
           echo "" | wrangler pages secret put DEMO_ACCOUNT_IDS --project-name "$PROJECT" 2>/dev/null || true
-          printf 'demo_ids=%s\n' "(关闭)" >> "$GITHUB_OUTPUT"
+          DEMO_DESC="(关闭)"
         fi
+
+        echo "demo_ids=${DEMO_DESC}" >> $GITHUB_OUTPUT
 
     - name: Deploy to Cloudflare Pages
       id: deploy
       working-directory: worker
       shell: bash
       run: |
+        source "${{ github.action_path }}/cf-auth.sh"
+
         # 不显式传目录：wrangler.toml 已配置 pages_build_output_dir = "public"
         wrangler pages deploy --project-name "${{ inputs.project_name }}" --branch main --commit-dirty
 
         # 获取 Account ID（优先复用前面解析的，否则回退 whoami）
-        ACCOUNT_ID="${CLOUDFLARE_ACCOUNT_ID:-$(wrangler whoami 2>/dev/null | grep -oE '[0-9a-f]{32}' | head -1 || echo "")}"
+        ACCOUNT_ID="$(cf_resolve_account_id)"
 
         # 通过 CF API 查询项目的实际 subdomain
         if [ -n "$ACCOUNT_ID" ]; then
-          if [ "$CF_AUTH_TYPE" = "token" ]; then
-            PROJECT_DETAILS=$(curl -sS -X GET "https://api.cloudflare.com/client/v4/accounts/$ACCOUNT_ID/pages/projects/${{ inputs.project_name }}" \
-              -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN")
-          else
-            PROJECT_DETAILS=$(curl -sS -X GET "https://api.cloudflare.com/client/v4/accounts/$ACCOUNT_ID/pages/projects/${{ inputs.project_name }}" \
-              -H "X-Auth-Email: $CLOUDFLARE_EMAIL" \
-              -H "X-Auth-Key: $CLOUDFLARE_API_KEY")
-          fi
+          cf_auth_args || exit 1
+          PROJECT_DETAILS=$(curl -s -X GET "https://api.cloudflare.com/client/v4/accounts/$ACCOUNT_ID/pages/projects/${{ inputs.project_name }}" \
+            "${CF_AUTH_ARGS[@]}")
           echo "Project API response: $PROJECT_DETAILS"
           RAW_SUBDOMAIN=$(echo "$PROJECT_DETAILS" | jq -r '.result.subdomain // empty' | tr -d '\r\n')
           echo "RAW_SUBDOMAIN=[$RAW_SUBDOMAIN]"
@@ -510,29 +459,25 @@ runs:
 
     - name: Deployment summary
       shell: bash
-      env:
-        SUMMARY_PROJECT_NAME: ${{ inputs.project_name }}
-        SUMMARY_D1_DATABASE_NAME: ${{ inputs.d1_database_name }}
-        SUMMARY_D1_DATABASE_ID: ${{ steps.d1.outputs.database_id }}
-        SUMMARY_KV_NAMESPACE_NAME: ${{ inputs.kv_namespace_name }}
-        SUMMARY_KV_NAMESPACE_ID: ${{ steps.kv.outputs.kv_namespace_id }}
-        SUMMARY_FULL_WIPE: ${{ inputs.full_wipe }}
-        SUMMARY_DEMO_MODE: ${{ inputs.demo_mode }}
-        SUMMARY_DEMO_ACCOUNT_IDS: ${{ steps.secrets.outputs.demo_ids }}
-        SUMMARY_DEPLOY_URL: ${{ steps.deploy.outputs.deploy_url }}
       run: |
-        {
-          printf '%s\n' "## 部署完成 ✅"
-          printf '\n'
-          printf '%s\n' "| 配置项 | 值 |"
-          printf '%s\n' "|--------|-----|"
-          printf '%s\n' "| CF 邮箱 | (出于安全不显示) |"
-          printf '%s\n' "| CF API Key | **** (已隐藏) |"
-          printf '| Pages 项目 | %s |\n' "$SUMMARY_PROJECT_NAME"
-          printf '| D1 数据库 | %s (%s) |\n' "$SUMMARY_D1_DATABASE_NAME" "$SUMMARY_D1_DATABASE_ID"
-          printf '| KV 命名空间 | %s (%s) |\n' "$SUMMARY_KV_NAMESPACE_NAME" "$SUMMARY_KV_NAMESPACE_ID"
-          printf '| 完全覆盖 | %s |\n' "$SUMMARY_FULL_WIPE"
-          printf '| 演示模式 | %s |\n' "$SUMMARY_DEMO_MODE"
-          printf '| 演示保护账户 IDs | %s |\n' "$SUMMARY_DEMO_ACCOUNT_IDS"
-          printf '| 访问地址 | %s |\n' "$SUMMARY_DEPLOY_URL"
-        } >> "$GITHUB_STEP_SUMMARY"
+        source "${{ github.action_path }}/cf-auth.sh"
+        echo "## 部署完成 ✅" >> $GITHUB_STEP_SUMMARY
+        echo "" >> $GITHUB_STEP_SUMMARY
+        echo "| 配置项 | 值 |" >> $GITHUB_STEP_SUMMARY
+        echo "|--------|-----|" >> $GITHUB_STEP_SUMMARY
+        if [ "$(cf_auth_type)" = "token" ]; then
+          echo "| 认证方式 | API Token（推荐） |" >> $GITHUB_STEP_SUMMARY
+          echo "| CF API Token | **** (已隐藏) |" >> $GITHUB_STEP_SUMMARY
+        else
+          echo "| 认证方式 | Global API Key (legacy) |" >> $GITHUB_STEP_SUMMARY
+          echo "| CF 邮箱 | (出于安全不显示) |" >> $GITHUB_STEP_SUMMARY
+          echo "| CF API Key | **** (已隐藏) |" >> $GITHUB_STEP_SUMMARY
+        fi
+        echo "| Cloudflare Account ID | $CLOUDFLARE_ACCOUNT_ID |" >> $GITHUB_STEP_SUMMARY
+        echo "| Pages 项目 | ${{ inputs.project_name }} |" >> $GITHUB_STEP_SUMMARY
+        echo "| D1 数据库 | ${{ inputs.d1_database_name }} (${{ steps.d1.outputs.database_id }}) |" >> $GITHUB_STEP_SUMMARY
+        echo "| KV 命名空间 | ${{ inputs.kv_namespace_name }} (${{ steps.kv.outputs.kv_namespace_id }}) |" >> $GITHUB_STEP_SUMMARY
+        echo "| 完全覆盖 | ${{ inputs.full_wipe }} |" >> $GITHUB_STEP_SUMMARY
+        echo "| 演示模式 | ${{ inputs.demo_mode }} |" >> $GITHUB_STEP_SUMMARY
+        echo "| 演示保护账户 IDs | ${{ steps.secrets.outputs.demo_ids }} |" >> $GITHUB_STEP_SUMMARY
+        echo "| 访问地址 | ${{ steps.deploy.outputs.deploy_url }} |" >> $GITHUB_STEP_SUMMARY
