@@ -65,6 +65,29 @@ API Token 是 Cloudflare 推荐的认证方式，支持细粒度的权限控制�
 8. 点击 **Continue to summary** → **Create Token**
 9. 复制生成的 Token（仅显示一次，请妥善保存）
 
+### 用脚本自动创建全功能 Token
+
+如果不想在 Dashboard 中逐项勾选权限，可以使用仓库里的脚本。脚本会从 Cloudflare 实时读取权限组 ID，兼容当前的 Read / Write 命名和旧版 Edit 命名，然后先打印预览，确认后才创建 Token。
+
+创建脚本本身需要一组已有的 Cloudflare 凭据，至少要能读取权限组并创建用户 Token。最省事的方式是临时使用 Global API Key + Email，也可以使用带有 API Tokens:Read 和 API Tokens:Write 的 API Token。脚本不会保存新 Token。
+
+先做 dry-run，确认权限和资源范围：
+
+~~~bash
+export CLOUDFLARE_GLOBAL_KEY='你的 Global API Key'
+export CLOUDFLARE_EMAIL='你的 Cloudflare 登录邮箱'
+
+node scripts/create-cloudflare-token.mjs \
+  --name cf-manager-runtime \
+  --account-id 你的AccountID \
+  --zone-id 你的ZoneID \
+  --dry-run
+~~~
+
+确认输出后，去掉 --dry-run 再执行。脚本会要求输入 CREATE，也可以在明确确认后加 --yes。省略 --account-id 和 --zone-id 时，Token 会覆盖全部账号和全部 Zone。只管理固定资源时建议传入对应 ID。--include-billing 会额外加入 Account.Billing:Read，用于识别 Workers 计划类型。如果账号权限列表中没有 Browser Run / Browser Rendering，可加 --skip-browser-rendering 创建不含浏览器渲染能力的 Token。
+
+脚本位置为 scripts/create-cloudflare-token.mjs，也支持 CLOUDFLARE_API_TOKEN 或项目部署工作流常用的 CF_API_TOKEN 环境变量。
+
 ---
 
 ## 方式二：Global API Key + Email
