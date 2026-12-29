@@ -18,7 +18,7 @@ vi.mock('../src/services/workerService', () => ({
 
 import { proxyFetch } from '../src/services/proxyService';
 import { deployWorker } from '../src/services/workerService';
-import { applyWorkerConfigDiff } from '../src/services/workerConfig';
+import { applyWorkerConfigDiff, getWorkerConfig } from '../src/services/workerConfig';
 
 const account = { id: 1, account_id: 'account-1', name: 'test' } as any;
 
@@ -102,5 +102,52 @@ describe('applyWorkerConfigDiff：只更新代码', () => {
       scriptContent: 'export default {}',
     })).rejects.toThrow('404');
     expect(deployWorker).not.toHaveBeenCalled();
+  });
+});
+
+describe('getWorkerConfig：优先读 settings 接口', () => {
+  beforeEach(() => {
+    vi.mocked(proxyFetch).mockReset();
+  });
+
+  it('settings 返回明文/机密变量与绑定，不再下载脚本包解析', async () => {
+    vi.mocked(proxyFetch).mockResolvedValue(new Response(JSON.stringify({
+      success: true,
+      result: {
+        compatibility_date: '2026-06-26',
+        compatibility_flags: [],
+        bindings: [
+          { type: 'plain_text', name: 'EDGE_EVER_AUTH_USERNAME', text: 'adminnote' },
+          { type: 'secret_text', name: 'EDGE_EVER_AUTH_PASSWORD' },
+          { type: 'd1', name: 'DB', id: 'db-1', database_id: 'db-1' },
+          { type: 'assets', name: 'ASSETS' },
+        ],
+      },
+    }), { headers: { 'content-type': 'application/json' } }));
+
+    const config = await getWorkerConfig(account, 'edgeever');
+
+    expect(proxyFetch).toHaveBeenCalledTimes(1);
+    expect(String(vi.mocked(proxyFetch).mock.calls[0][0])).toContain('/workers/scripts/edgeever/settings');
+    expect(config.vars).toEqual([
+      { name: 'EDGE_EVER_AUTH_USERNAME', value: 'adminnote', secret: false, type: 'plain_text' },
+      { name: 'EDGE_EVER_AUTH_PASSWORD', value: null, secret: true, type: 'secret_text' },
+    ]);
+    expect(config.hasAssets).toBe(true);
+    expect(config.compatibilityDate).toBe('2026-06-26');
+  });
+
+  it('settings 失败时回退到脚本包 metadata 解析', async () => {
+    vi.mocked(proxyFetch)
+      .mockResolvedValueOnce(new Response('unavailable', { status: 500 }))
+      .mockImplementation(async () => workerResponse());
+
+    const config = await getWorkerConfig(account, 'demo');
+
+    expect(config.vars).toEqual(expect.arrayContaining([
+      { name: 'FOO', value: 'bar', secret: false, type: 'plain_text' },
+      { name: 'TOKEN', value: null, secret: true, type: 'secret_text' },
+    ]));
+    expect(config.hasAssets).toBe(true);
   });
 });

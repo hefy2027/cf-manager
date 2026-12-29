@@ -38,10 +38,6 @@ export interface WorkerConfigResult {
 
 export async function getWorkerConfig(account: Account, name: string): Promise<WorkerConfigResult> {
   const authHeaders = getAuthHeaders(account);
-  const resp = await proxyFetch(`${CF_BASE}/accounts/${account.account_id}/workers/scripts/${name}`, { headers: authHeaders }, 30000, undefined, account);
-  if (!resp.ok) throw new Error(`Failed to fetch worker config: ${resp.status} ${(await resp.text()).slice(0, 300)}`);
-  const buf = Buffer.from(await resp.arrayBuffer());
-  const contentType = (resp.headers.get('content-type') || '') as string;
   const vars: WorkerConfigVar[] = [];
   const bindings: WorkerConfigBinding[] = [];
   const bindingTypes = new Set<string>();
@@ -70,6 +66,37 @@ export async function getWorkerConfig(account: Account, name: string): Promise<W
       });
     }
   };
+
+  // 0) 优先用 settings 接口直接读 JSON 配置。下载脚本包解析 multipart
+  //    metadata 对带静态资源/多模块的 Worker 会失败，明文变量随之消失
+  //    （机密变量走 secrets 接口所以仍能显示）。
+  try {
+    const settingsResp = await proxyFetch(
+      `${CF_BASE}/accounts/${account.account_id}/workers/scripts/${name}/settings`,
+      { headers: authHeaders }, 30000, undefined, account,
+    );
+    if (settingsResp.ok) {
+      const settings = (await settingsResp.json())?.result;
+      if (Array.isArray(settings?.bindings)) {
+        compatibilityDate = settings.compatibility_date;
+        compatibilityFlags = settings.compatibility_flags;
+        for (const b of settings.bindings) mapBinding(b);
+        return {
+          vars,
+          bindings,
+          bindingTypes: [...bindingTypes],
+          compatibilityDate,
+          compatibilityFlags,
+          hasAssets: bindingTypes.has('assets'),
+        };
+      }
+    }
+  } catch { /* settings 不可用时走下面的脚本包解析兜底 */ }
+
+  const resp = await proxyFetch(`${CF_BASE}/accounts/${account.account_id}/workers/scripts/${name}`, { headers: authHeaders }, 30000, undefined, account);
+  if (!resp.ok) throw new Error(`Failed to fetch worker config: ${resp.status} ${(await resp.text()).slice(0, 300)}`);
+  const buf = Buffer.from(await resp.arrayBuffer());
+  const contentType = (resp.headers.get('content-type') || '') as string;
 
   // 1) multipart metadata part（非版本化 worker 的 GET /scripts/:name 返回 bindings）
   if (/multipart\/form-data/i.test(contentType)) {
