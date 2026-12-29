@@ -516,7 +516,32 @@ app.post('/batch-deploy', async (c) => {
         }
 
         if (isZip) {
-          await deployWorker(account, c.env.ENCRYPTION_KEY, t.workerName, new Uint8Array(0), { ...assetsOpts, packageZip, mainModule, bindings: allBindings });
+          // ZIP 重部署不走 config diff，但同样不能清掉原有 Secrets / Assets。
+          const current = isRedeploy
+            ? await getWorkerConfig(account, c.env.ENCRYPTION_KEY, t.workerName)
+            : null;
+          const managedBindingTypes = new Set([
+            'plain_text', 'json', 'secret_text', 'assets',
+            'kv_namespace', 'd1', 'r2_bucket', 'ai',
+            'durable_object_namespace', 'service', 'queue',
+          ]);
+          await deployWorker(account, c.env.ENCRYPTION_KEY, t.workerName, new Uint8Array(0), {
+            ...assetsOpts,
+            packageZip,
+            mainModule,
+            bindings: allBindings,
+            ...(current ? {
+              keepBindings: [...new Set([
+                'secret_text',
+                ...(current.hasAssets ? ['assets'] : []),
+                ...(current.bindingTypes || []).filter(type => !managedBindingTypes.has(type)),
+              ])],
+              keepAssets: !!current.hasAssets && !assetsOpts,
+              compatibilityDate: current.compatibilityDate,
+              compatibilityFlags: current.compatibilityFlags,
+            } : {}),
+          });
+          if (current) await getWorkerConfig(account, c.env.ENCRYPTION_KEY, t.workerName);
         } else {
           await deployWorker(account, c.env.ENCRYPTION_KEY, t.workerName, new TextEncoder().encode(scriptContent!), { ...assetsOpts, bindings: allBindings });
         }

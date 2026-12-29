@@ -565,7 +565,28 @@ router.post('/batch-deploy', uploadWorkerAssets.fields([{ name: 'script' }, { na
         if (scriptUrl) {
           await deployWorkerFromUrl(account, t.workerName, scriptUrl, { ...baseOpts, bindings: allBindings });
         } else if (isZip) {
-          await deployWorker(account, t.workerName, '', { ...baseOpts, packageZip: scriptFile!.buffer, bindings: allBindings });
+          const current = isRedeploy ? await getWorkerConfig(account, t.workerName) : null;
+          const managedBindingTypes = new Set([
+            'plain_text', 'json', 'secret_text', 'assets',
+            'kv_namespace', 'd1', 'r2_bucket', 'ai',
+            'durable_object_namespace', 'service', 'queue',
+          ]);
+          await deployWorker(account, t.workerName, '', {
+            ...baseOpts,
+            packageZip: scriptFile!.buffer,
+            bindings: allBindings,
+            ...(current ? {
+              keepBindings: [...new Set([
+                'secret_text',
+                ...(current.hasAssets ? ['assets'] : []),
+                ...(current.bindingTypes || []).filter(type => !managedBindingTypes.has(type)),
+              ])],
+              keepAssets: !!current.hasAssets && !assetsOpts,
+              compatibilityDate: current.compatibilityDate,
+              compatibilityFlags: current.compatibilityFlags,
+            } : {}),
+          });
+          if (current) await getWorkerConfig(account, t.workerName);
         } else {
           await deployWorker(account, t.workerName, scriptContent!, { ...baseOpts, bindings: allBindings });
         }

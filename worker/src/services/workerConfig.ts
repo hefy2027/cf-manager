@@ -1,5 +1,5 @@
 import { Account } from '../db/models';
-import { cfFetch, cfFetchRaw } from './cfApi';
+import { cfFetch, cfFetchRaw, CfApiError } from './cfApi';
 import { deployWorker } from './assetsDeploy';
 import { resolveVarType, normalizeJsonText } from './bindings';
 import type { ManualVarInput, VarType } from './bindings';
@@ -15,6 +15,11 @@ export interface WorkerConfigVar {
 export interface WorkerConfig {
   vars: WorkerConfigVar[];
   bindings: Array<{ type: string; name: string; resourceName?: string; mode: 'existing'; className?: string; scriptName?: string; service?: string; environment?: string; queueName?: string }>;
+  // 内部重部署信息：原始 binding 类型与兼容性配置，用于只更新代码时原样保留现有配置。
+  bindingTypes?: string[];
+  compatibilityDate?: string;
+  compatibilityFlags?: string[];
+  hasAssets?: boolean;
 }
 
 // 提取 multipart 中 name="metadata" 的 part（content 端点解析 worker.js 的对称实现）
@@ -49,13 +54,15 @@ function extractMetadataPart(buf: Uint8Array, contentType: string): any | null {
   return null;
 }
 
-export async function getWorkerConfig(account: Account, encryptionKey: string, name: string): Promise<WorkerConfig> {
-  const resp = await cfFetchRaw(account, `/accounts/${account.account_id}/workers/scripts/${name}`, encryptionKey);
-  const buf = new Uint8Array(await resp.arrayBuffer());
-  const meta = extractMetadataPart(buf, resp.headers.get('content-type') || '');
+function workerConfigFromBindings(
+  rawBindings: any[],
+  compatibilityDate?: string,
+  compatibilityFlags?: string[],
+  hasAssetsFlag = false,
+): WorkerConfig {
   const vars: WorkerConfig['vars'] = [];
   const bindings: WorkerConfig['bindings'] = [];
-  for (const b of (meta?.bindings || [])) {
+  for (const b of rawBindings) {
     if (b.type === 'plain_text') vars.push({ name: b.name, value: b.text ?? '', secret: false, type: 'plain_text' });
     else if (b.type === 'secret_text') vars.push({ name: b.name, value: null, secret: true, type: 'secret_text' });
     // CF 的 json binding 把值放在 json 字段里（对象/数组/数字…），回显为格式化文本供编辑
@@ -75,7 +82,51 @@ export async function getWorkerConfig(account: Account, encryptionKey: string, n
       });
     }
   }
-  return { vars, bindings };
+  const bindingTypes = [...new Set<string>(rawBindings
+    .map((b: any) => b.type)
+    .filter((type: unknown): type is string => typeof type === 'string' && type.length > 0))];
+  return {
+    vars,
+    bindings,
+    bindingTypes,
+    compatibilityDate,
+    compatibilityFlags,
+    hasAssets: bindingTypes.includes('assets') || hasAssetsFlag,
+  };
+}
+
+export async function getWorkerConfig(account: Account, encryptionKey: string, name: string): Promise<WorkerConfig> {
+  // 优先用 settings 接口直接读 JSON 配置。旧路径下载整个脚本包再解析
+  // multipart metadata，带静态资源/多模块的 Worker（如 EdgeEver）会解析失败，
+  // 导致明文变量在界面上消失（机密变量走 secrets 接口所以仍能显示）。
+  try {
+    const data = await cfFetch<any>(
+      account,
+      `/accounts/${account.account_id}/workers/scripts/${name}/settings`,
+      encryptionKey,
+    );
+    const settings = data?.result;
+    if (Array.isArray(settings?.bindings)) {
+      return workerConfigFromBindings(
+        settings.bindings,
+        settings.compatibility_date,
+        settings.compatibility_flags,
+      );
+    }
+  } catch {
+    // settings 不可用（权限/旧接口）时回退到脚本包解析；Worker 不存在时
+    // 下面的脚本请求同样会报错，不会把缺失误报成空配置。
+  }
+  const resp = await cfFetchRaw(account, `/accounts/${account.account_id}/workers/scripts/${name}`, encryptionKey);
+  if (!resp.ok) throw new CfApiError(resp.status, await resp.text());
+  const buf = new Uint8Array(await resp.arrayBuffer());
+  const meta = extractMetadataPart(buf, resp.headers.get('content-type') || '');
+  return workerConfigFromBindings(
+    meta?.bindings || [],
+    meta?.compatibility_date,
+    meta?.compatibility_flags,
+    !!meta?.assets,
+  );
 }
 
 export async function getPagesConfig(account: Account, encryptionKey: string, name: string): Promise<WorkerConfig> {
@@ -97,6 +148,7 @@ export async function getPagesConfig(account: Account, encryptionKey: string, na
 // 拉取现有代码（GET script → 提取 worker.js part，逻辑与 worker routes content 端点一致）
 async function getScriptContent(account: Account, encryptionKey: string, name: string): Promise<string> {
   const resp = await cfFetchRaw(account, `/accounts/${account.account_id}/workers/scripts/${name}`, encryptionKey);
+  if (!resp.ok) throw new CfApiError(resp.status, await resp.text());
   const buf = new Uint8Array(await resp.arrayBuffer());
   const contentType = resp.headers.get('content-type') || '';
   if (!/multipart\/form-data/i.test(contentType)) return new TextDecoder().decode(buf);
@@ -161,7 +213,14 @@ export async function applyWorkerConfigDiff(
     type === 'durable_object_namespace' ? 'durable_object' :
     type === 'kv_namespace' ? 'kv' :
     type === 'r2_bucket' ? 'r2' : type;
-  const bindingFingerprint = (arr: any[]) => JSON.stringify((arr || []).filter((b: any) => b.type !== 'secret_text').map((b: any) => `${toIntentType(b.type)}:${b.name}`).sort());
+  // 只比较前端可编辑的绑定类型。assets 等不可编辑绑定不参与 diff，避免被误判为删除；
+  // 它们会在上传时通过 keep_bindings / keep_assets 原样保留。
+  const editableBindingTypes = new Set(['kv', 'd1', 'r2', 'ai', 'durable_object', 'service', 'queue']);
+  const bindingFingerprint = (arr: any[]) => JSON.stringify((arr || [])
+    .map((b: any) => ({ type: toIntentType(b.type), name: b.name }))
+    .filter((b: any) => editableBindingTypes.has(b.type))
+    .map((b: any) => `${b.type}:${b.name}`)
+    .sort());
   const bindingsChanged = bindingFingerprint(opts.bindings) !== bindingFingerprint(current.bindings);
 
   for (const s of currentSecretNames) {
@@ -172,11 +231,38 @@ export async function applyWorkerConfigDiff(
     }
   }
 
-  if (plainChanged || bindingsChanged) {
-    const content = opts.scriptContent !== undefined && opts.scriptContent !== null
-      ? opts.scriptContent
+  const hasNewScript = opts.scriptContent !== undefined && opts.scriptContent !== null;
+  const configChanged = plainChanged || bindingsChanged;
+  // 只要用户提供了新代码，就必须上传。旧逻辑只看变量/绑定 diff，导致“只改代码、
+  // 变量不变”时新代码被丢弃，却仍返回部署成功。
+  if (hasNewScript || configChanged) {
+    const content = hasNewScript
+      ? opts.scriptContent!
       : await getScriptContent(account, encryptionKey, name);
-    await deployWorker(account, encryptionKey, name, new TextEncoder().encode(content), { bindings: opts.bindings });
+    const codeOnly = hasNewScript && !configChanged;
+    const managedBindingTypes = new Set([
+      'plain_text', 'json', 'secret_text', 'assets',
+      'kv_namespace', 'd1', 'r2_bucket', 'ai',
+      'durable_object_namespace', 'service', 'queue',
+    ]);
+    const preservedBindingTypes = codeOnly
+      ? (current.bindingTypes || [])
+      : [...new Set([
+          'secret_text',
+          ...(current.hasAssets ? ['assets'] : []),
+          ...(current.bindingTypes || []).filter(type => !managedBindingTypes.has(type)),
+        ])];
+    await deployWorker(account, encryptionKey, name, new TextEncoder().encode(content), {
+      // 只改代码时不重传任何 binding，全部由 keep_bindings 保留；
+      // 配置有变化时重传前端配置，但 secret 仍由下方 secrets API 单独更新。
+      bindings: codeOnly ? [] : opts.bindings.filter(b => b.type !== 'secret_text'),
+      keepBindings: preservedBindingTypes,
+      keepAssets: !!current.hasAssets,
+      compatibilityDate: current.compatibilityDate,
+      compatibilityFlags: current.compatibilityFlags,
+    });
+    // 上传后重新读取，确认目标 Worker 确实存在，避免再次假成功。
+    await getWorkerConfig(account, encryptionKey, name);
   }
 
   for (const v of opts.vars || []) {
