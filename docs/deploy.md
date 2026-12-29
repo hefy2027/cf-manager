@@ -58,7 +58,7 @@ CF Manager 支持三种部署方式。推荐使用 **Fork 一键部署**，最�
 2. 点击 **Run workflow**，填入参数：
    - `cf_api_key`：Cloudflare Global API Key
    - `cf_email`：Cloudflare 账号邮箱
-   - `full_wipe`：勾选后可完全清空 D1 + KV 后重建（纯净部署）
+   - `full_wipe`：勾选后可完全清空 D1 + KV 数据并重建 Schema，同时保留 D1/KV 资源 ID，避免现有 Pages binding 失效
    - 其他保持默认即可
 3. 点击绿色 **Run workflow** 按钮
 

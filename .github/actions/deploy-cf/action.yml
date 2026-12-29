@@ -20,7 +20,7 @@ inputs:
     required: false
     default: 'cfmgr'
   full_wipe:
-    description: '完全覆盖：删除并重建 D1 + KV'
+    description: '完全覆盖：清空并重建 D1 Schema，同时清空 KV（保留资源 ID）'
     required: false
     default: 'false'
   demo_mode:
@@ -131,16 +131,21 @@ runs:
 
         # 用 CF REST API 查询 D1 列表（绕开 wrangler d1 list --json 在 4.x 的兼容性问题）
         cloudflare_api_request() {
-          REQUEST_METHOD="$1"
-          REQUEST_URL="$2"
+          local REQUEST_METHOD="$1"
+          local REQUEST_URL="$2"
+          local REQUEST_BODY="${3:-}"
+          local -a AUTH_ARGS=()
+          local -a BODY_ARGS=()
+
           if [ "$CF_AUTH_TYPE" = "token" ]; then
-            curl -sS -X "$REQUEST_METHOD" "$REQUEST_URL" \
-              -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN"
+            AUTH_ARGS=(-H "Authorization: Bearer $CLOUDFLARE_API_TOKEN")
           else
-            curl -sS -X "$REQUEST_METHOD" "$REQUEST_URL" \
-              -H "X-Auth-Email: $CLOUDFLARE_EMAIL" \
-              -H "X-Auth-Key: $CLOUDFLARE_API_KEY"
+            AUTH_ARGS=(-H "X-Auth-Email: $CLOUDFLARE_EMAIL" -H "X-Auth-Key: $CLOUDFLARE_API_KEY")
           fi
+          if [ -n "$REQUEST_BODY" ]; then
+            BODY_ARGS=(-H "Content-Type: application/json" --data "$REQUEST_BODY")
+          fi
+          curl -sS -X "$REQUEST_METHOD" "$REQUEST_URL" "${AUTH_ARGS[@]}" "${BODY_ARGS[@]}"
         }
         list_d1() {
           cloudflare_api_request GET "https://api.cloudflare.com/client/v4/accounts/$ACCOUNT_ID/d1/database"
@@ -153,32 +158,6 @@ runs:
         get_db_id() {
           echo "$1" | jq -r --arg name "$2" '.result[]? | select(.name==$name) | .uuid' 2>/dev/null | head -1
         }
-
-        # --- 完全覆盖：删除旧数据库 ---
-        if [ "${{ inputs.full_wipe }}" = "true" ]; then
-          echo "完全覆盖模式：尝试删除旧 D1 数据库..."
-          DB_OLD_ID=$(get_db_id "$DB_LIST" "$DB_NAME")
-          if [ -n "$DB_OLD_ID" ]; then
-            echo "找到数据库 ID: $DB_OLD_ID，正在删除..."
-            cloudflare_api_request DELETE \
-              "https://api.cloudflare.com/client/v4/accounts/$ACCOUNT_ID/d1/database/$DB_OLD_ID" >/dev/null
-            sleep 3
-            # 确认是否已消失
-            DB_LIST2=$(list_d1)
-            DB_STILL=$(get_db_id "$DB_LIST2" "$DB_NAME")
-            if [ -n "$DB_STILL" ]; then
-              echo "API 删除未生效，尝试 wrangler 按名称删除..."
-              wrangler d1 delete "$DB_NAME" -y 2>&1 || echo "删除失败，继续"
-              sleep 2
-            fi
-          else
-            echo "未在列表中匹配到数据库，尝试 wrangler 按名称删除..."
-            wrangler d1 delete "$DB_NAME" -y 2>&1 || echo "数据库可能不存在或已被删除"
-            sleep 2
-          fi
-          # 删除后重新拉取列表
-          DB_LIST=$(list_d1)
-        fi
 
         DB_ID=$(get_db_id "$DB_LIST" "$DB_NAME")
 
@@ -194,11 +173,22 @@ runs:
         else
           echo "Database already exists: $DB_NAME (ID: $DB_ID)"
           if [ "${{ inputs.full_wipe }}" = "true" ]; then
-            echo "完全覆盖模式：清空所有表数据..."
-            wrangler d1 execute "$DB_NAME" --command="DROP TABLE IF EXISTS quota_usage" --remote || true
-            wrangler d1 execute "$DB_NAME" --command="DROP TABLE IF EXISTS audit_log" --remote || true
-            wrangler d1 execute "$DB_NAME" --command="DROP TABLE IF EXISTS app_settings" --remote || true
-            wrangler d1 execute "$DB_NAME" --command="DROP TABLE IF EXISTS accounts" --remote || true
+            # 保留 D1 资源及 UUID，只重建 Schema。删除数据库会使现有 Pages
+            # Deployment 的 DB binding 永久指向已删除 UUID，导致运行时 D1_ERROR。
+            echo "完全覆盖模式：保留 D1 ID 并清空所有表数据..."
+            # 从 schema.sql 读取表名，按声明顺序反向删除，确保外键子表先于 accounts 删除。
+            mapfile -t D1_TABLE_NAMES < <(
+              sed -nE 's/^CREATE TABLE IF NOT EXISTS[[:space:]]+([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*\($/\1/p' worker/src/db/schema.sql
+            )
+            if [ "${#D1_TABLE_NAMES[@]}" -eq 0 ]; then
+              echo "ERROR: 无法从 worker/src/db/schema.sql 读取 D1 表名"
+              exit 1
+            fi
+            for ((TABLE_INDEX=${#D1_TABLE_NAMES[@]} - 1; TABLE_INDEX >= 0; TABLE_INDEX--)); do
+              D1_TABLE_NAME="${D1_TABLE_NAMES[$TABLE_INDEX]}"
+              echo "清理 D1 表: $D1_TABLE_NAME"
+              wrangler d1 execute "$DB_NAME" --command="DROP TABLE IF EXISTS $D1_TABLE_NAME" --remote
+            done
             echo "重新初始化 Schema..."
             wrangler d1 execute "$DB_NAME" --file=worker/src/db/schema.sql --remote
           fi
@@ -301,38 +291,26 @@ runs:
         # 用 CF REST API 查询（绕开 wrangler kv namespace list --json 在 4.x 的兼容性问题，
         # 同时保证 account 上下文与后续 wrangler 调用一致）
         cloudflare_api_request() {
-          REQUEST_METHOD="$1"
-          REQUEST_URL="$2"
+          local REQUEST_METHOD="$1"
+          local REQUEST_URL="$2"
+          local REQUEST_BODY="${3:-}"
+          local -a AUTH_ARGS=()
+          local -a BODY_ARGS=()
+
           if [ "$CF_AUTH_TYPE" = "token" ]; then
-            curl -sS -X "$REQUEST_METHOD" "$REQUEST_URL" \
-              -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN"
+            AUTH_ARGS=(-H "Authorization: Bearer $CLOUDFLARE_API_TOKEN")
           else
-            curl -sS -X "$REQUEST_METHOD" "$REQUEST_URL" \
-              -H "X-Auth-Email: $CLOUDFLARE_EMAIL" \
-              -H "X-Auth-Key: $CLOUDFLARE_API_KEY"
+            AUTH_ARGS=(-H "X-Auth-Email: $CLOUDFLARE_EMAIL" -H "X-Auth-Key: $CLOUDFLARE_API_KEY")
           fi
+          if [ -n "$REQUEST_BODY" ]; then
+            BODY_ARGS=(-H "Content-Type: application/json" --data "$REQUEST_BODY")
+          fi
+          curl -sS -X "$REQUEST_METHOD" "$REQUEST_URL" "${AUTH_ARGS[@]}" "${BODY_ARGS[@]}"
         }
         list_kv() {
           cloudflare_api_request GET "https://api.cloudflare.com/client/v4/accounts/$ACCOUNT_ID/storage/kv/namespaces"
         }
         KV_LIST_FULL=$(list_kv)
-
-        # --- 完全覆盖：删除同名 namespace ---
-        if [ "${{ inputs.full_wipe }}" = "true" ]; then
-          echo "完全覆盖模式：清空 KV 命名空间..."
-          KV_OLD_ID=$(echo "$KV_LIST_FULL" | jq -r --arg name "$KV_NAME" '.result[]? | select(.title==$name) | .id' 2>/dev/null | head -1 || echo "")
-          if [ -n "$KV_OLD_ID" ]; then
-            echo "删除旧 KV namespace: $KV_OLD_ID"
-            cloudflare_api_request DELETE \
-              "https://api.cloudflare.com/client/v4/accounts/$ACCOUNT_ID/storage/kv/namespaces/$KV_OLD_ID" >/dev/null
-            echo "等待删除生效..."
-            sleep 5
-          else
-            echo "未找到同名 KV namespace，跳过删除"
-          fi
-          # 删除后重新拉取列表
-          KV_LIST_FULL=$(list_kv)
-        fi
 
         echo "=== CF REST API 查询 KV namespace 结果 ==="
         echo "$KV_LIST_FULL" | jq -r '.result[]? | "\(.title)\t\(.id)"' 2>/dev/null || { echo "API 返回异常，原始输出:"; echo "$KV_LIST_FULL"; }
@@ -351,6 +329,45 @@ runs:
           echo "ERROR: 无法获取 KV namespace ID"
           echo "请手动在 CF Dashboard 中查询 $KV_NAME 的 namespace ID 并填入 wrangler.toml"
           exit 1
+        fi
+
+        if [ "${{ inputs.full_wipe }}" = "true" ]; then
+          # 与 D1 一样保留 namespace ID，避免现有 Pages Deployment 的 KV
+          # binding 指向已删除资源。每轮删除第一页，直到 namespace 为空；
+          # 删除过程中继续使用 cursor 可能因结果集变化而跳过键。
+          echo "完全覆盖模式：保留 KV namespace ID 并清空所有键..."
+          KV_DELETED_KEY_COUNT=0
+          while true; do
+            KV_KEYS_URL="https://api.cloudflare.com/client/v4/accounts/$ACCOUNT_ID/storage/kv/namespaces/$KV_ID/keys?limit=1000"
+            KV_KEYS_RESPONSE=$(cloudflare_api_request GET "$KV_KEYS_URL")
+            if ! KV_KEY_NAMES=$(printf '%s' "$KV_KEYS_RESPONSE" | jq -e -c '
+              if .success != true or (.result | type) != "array" then
+                error("invalid KV key list response")
+              else
+                [.result[] | .name]
+              end
+            ' 2>/dev/null); then
+              echo "ERROR: 获取 KV namespace keys 失败"
+              printf '%s' "$KV_KEYS_RESPONSE" | jq -r '.errors[]?.message' 2>/dev/null || true
+              exit 1
+            fi
+            KV_KEY_COUNT=$(printf '%s' "$KV_KEY_NAMES" | jq 'length')
+            if [ "$KV_KEY_COUNT" -eq 0 ]; then
+              break
+            fi
+
+            KV_BULK_DELETE_URL="https://api.cloudflare.com/client/v4/accounts/$ACCOUNT_ID/storage/kv/namespaces/$KV_ID/bulk"
+            KV_DELETE_RESPONSE=$(cloudflare_api_request DELETE "$KV_BULK_DELETE_URL" "$KV_KEY_NAMES")
+
+            KV_DELETE_SUCCEEDED=$(printf '%s' "$KV_DELETE_RESPONSE" | jq -r '.success == true')
+            if [ "$KV_DELETE_SUCCEEDED" != "true" ]; then
+              echo "ERROR: 清空 KV namespace 失败"
+              printf '%s' "$KV_DELETE_RESPONSE" | jq -r '.errors[]?.message' 2>/dev/null || true
+              exit 1
+            fi
+            KV_DELETED_KEY_COUNT=$((KV_DELETED_KEY_COUNT + KV_KEY_COUNT))
+          done
+          echo "KV namespace 已清空，共删除 $KV_DELETED_KEY_COUNT 个键"
         fi
 
         echo "KV namespace ready: $KV_NAME (ID: $KV_ID)"
